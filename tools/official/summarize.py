@@ -2,10 +2,11 @@
 """Summarize audit results of the official code into a Markdown report (paper vs official run).
 
 Reads from --audit_dir:
-  prep_report_<DS>.json   (prep_amazon.py)
-  probes_<DS>.json        (audit_probes.py)
-  fullrank_<DS>_*.json    (fullrank_eval.py)
-  stage2_<DS>.json        (run_stage2.py)
+  prep_report_<DS>.json       (prep_amazon.py, official tail10 data)
+  prep_report_<DS>_full.json  (prep_amazon.py --max_seq_len 0, untruncated data; optional)
+  probes_<DS>.json            (audit_probes.py)
+  fullrank_<DS>_*.json        (fullrank_eval.py)
+  stage2_<DS>.json            (run_stage2.py)
 """
 
 import argparse
@@ -57,6 +58,11 @@ def main():
             s = prep.get(key)
             if s:
                 L.append(f"| {name} | {s['users']} | {s['items']} | {s['interactions']} | {s['avg_len']} |")
+        full = load(os.path.join(d, f"prep_report_{ds}_full.json"))
+        if full and full.get("official_output"):
+            s = full["official_output"]
+            L.append(f"| Full-data output (no truncation; `processed_full/`) | {s['users']} | {s['items']} | "
+                     f"{s['interactions']} | {s['avg_len']} |")
         L += ["", f"Checkpoint A vs paper: users {pct(a['users'], tgt.get('users'))}, items {pct(a['items'], tgt.get('items'))}, "
                   f"interactions {pct(a['interactions'], tgt.get('interactions'))}.",
               f"Image URL check: {prep.get('image_url_check')}; images: {prep.get('images', {}).get('missing_after')} missing "
@@ -99,10 +105,18 @@ def main():
     L += [""] + [r for r in drop_rows if r.startswith("<!--")] + [""]
 
     L += ["## 4. Plug setting (Stage 2, official SASRec, full ranking)", "",
-          "| Label | mode | seeds | epochs run | " + " | ".join(f"{m} ours / paper (Δ)" for m in METRICS) + " |",
-          "|---|---|---|---|" + "---|" * len(METRICS)]
+          "| Label | data | mode | seeds | epochs run | " + " | ".join(f"{m} ours / paper (Δ)" for m in METRICS)
+          + " | N@20 vs SASRec-ID: ours / paper |",
+          "|---|---|---|---|---|" + "---|" * len(METRICS) + "---|"]
     st2 = load(os.path.join(d, f"stage2_{ds}.json")) or []
+    # SASRec ID-only reference per data version (relative comparison is meaningful even when levels differ)
+    ref = {}
     for r in st2:
+        if r.get("mode") == "id_only" and r.get("paper_key") == "sasrec":
+            ref.setdefault(r.get("data_mode", "tail10"), r["mean"]["N@20"])
+    paper_ref = TARGETS["sasrec"].get(ds, {}).get("N@20")
+    for r in st2:
+        dm = r.get("data_mode", "tail10")
         tgt = TARGETS.get(r.get("paper_key"), {}).get(ds, {})
         ep = ",".join(str(s.get("epochs_run")) for s in r["per_seed"])
         cells = []
@@ -110,8 +124,15 @@ def main():
             sd = r["std"].get(m, 0.0)
             ours = f"{r['mean'][m]:.4f}" + (f"±{sd:.4f}" if len(r["per_seed"]) > 1 else "")
             cells.append(f"{ours} / {fmt(tgt.get(m))} ({pct(r['mean'][m], tgt.get(m))})")
-        L.append(f"| {r['label']} | {r['mode']} | {len(r['per_seed'])} | {ep} | " + " | ".join(cells) + " |")
-    L += ["", "Paper keys: sasrec = ID-only SASRec row; *_plug = VLM2Rec_plug setting rows of the main table.", ""]
+        rel = "—"
+        if r.get("mode") != "id_only":
+            rel = f"{pct(r['mean']['N@20'], ref.get(dm))} / {pct(tgt.get('N@20'), paper_ref)}"
+        L.append(f"| {r['label']} | {dm} | {r['mode']} | {len(r['per_seed'])} | {ep} | " + " | ".join(cells)
+                 + f" | {rel} |")
+    note = ("Paper keys: sasrec = ID-only SASRec row; *_plug = VLM2Rec_plug setting rows of the main table. "
+            "Last column: N@20 relative to the SASRec ID-only run on the same data version (ours) and to the "
+            "paper's SASRec row (paper).")
+    L += ["", note, ""]
 
     text = "\n".join(L)
     print(text)

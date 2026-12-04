@@ -10,13 +10,20 @@ Defaults are read (without importing) from cf_baselines/run_backbone.py (`Params
 
 Item embeddings (item_emb_*.pt written by the official generate_item_embeddings) are copied to
 <official>/datasets/item_emb/<DS>/<emb_name>/ which is where the official loader looks.
-The final test metrics are parsed from the official log and appended to --out_json.
+The final test metrics are parsed from the official log and stored in --out_json (one record per --label).
+
+Data version: --data_dir points the official loader to another processed folder (it reads
+<data_dir><data_name>.txt), e.g. ../datasets/processed_full/ for the untruncated data written by
+`prep_amazon.py --max_seq_len 0 --out_subdir processed_full`. --data_mode is only a tag stored in the JSON.
+
+Resume: the record is saved after every seed. A re-run with the same label and the same configuration
+re-uses the seeds already in --out_json and only runs the missing ones (--rerun forces all seeds).
 
 Example:
   python tools/official/run_stage2.py --official_dir /content/work/official --data_name Beauty \
       --mode modality_only --emb_dir /content/work/official/results/vlm_item_emb/Beauty/vanilla/epoch_0/Qwen_Qwen2.5-VL-3B-Instruct \
       --emb_name vanilla --label VLM_Vanilla_plug_modality_only --paper_key vanilla_plug \
-      --seeds 42 --out_json /content/drive/MyDrive/VLM2Rec_work/audit_results/stage2_Beauty.json
+      --seeds 42 43 44 45 46 --out_json /content/drive/MyDrive/VLM2Rec_work/audit_results/stage2_Beauty.json
 """
 
 import argparse
@@ -32,6 +39,8 @@ import sys
 import time
 
 MODES = ("id_only", "concat", "modality_only", "add")
+SHOW = ("H@10", "H@20", "N@10", "N@20")
+DEFAULT_DATA_DIR = "../datasets/processed/"  # official Params.data_dir (relative to cf_baselines/)
 
 
 def read_official_defaults(run_backbone_py):
@@ -82,6 +91,69 @@ def parse_test_metrics(log_path):
     return m, n_epochs
 
 
+def signature(rec):
+    """What must be identical for per-seed results of an existing record to be re-used."""
+    return {
+        "mode": rec.get("mode"), "emb_name": rec.get("emb_name"), "emb_dir": rec.get("emb_dir"),
+        "n_emb_files": rec.get("n_emb_files"), "data_name": rec.get("data_name"),
+        "data_dir": rec.get("data_dir", DEFAULT_DATA_DIR), "model_name": rec.get("model_name", "sasrec"),
+        "overrides": list(rec.get("overrides") or []), "params": rec.get("params"),
+    }
+
+
+def aggregate(per_seed):
+    keys = per_seed[0]["metrics"].keys()
+    mean = {k: statistics.mean(r["metrics"][k] for r in per_seed) for k in keys}
+    std = {k: (statistics.stdev(r["metrics"][k] for r in per_seed) if len(per_seed) > 1 else 0.0) for k in keys}
+    return mean, std
+
+
+def format_summary(record):
+    """Compact per-seed table + mean ± std (printed last, so `| tail -n 15` shows it)."""
+    head = (f"[stage2] {record['label']}  data={record.get('data_mode')}  mode={record['mode']}  "
+            f"seeds={len(record['per_seed'])}")
+    lines = [head]
+    for r in sorted(record["per_seed"], key=lambda r: r["seed"]):
+        cells = "  ".join(f"{k} {r['metrics'][k]:.4f}" for k in SHOW)
+        lines.append(f"  seed {r['seed']}: {cells}  (epochs {r.get('epochs_run')}{', reused' if r.get('reused') else ''})")
+    cells = "  ".join(f"{k} {record['mean'][k]:.4f}±{record['std'][k]:.4f}" for k in SHOW)
+    lines.append(f"  mean±std: {cells}")
+    return "\n".join(lines)
+
+
+def save_record(out_json, record):
+    os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
+    data = []
+    if os.path.exists(out_json):
+        with open(out_json, encoding="utf-8") as f:
+            data = json.load(f)
+    idx = next((i for i, r in enumerate(data) if r.get("label") == record["label"]), None)
+    if idx is None:
+        data.append(record)
+    else:
+        data[idx] = record  # update in place: keeps the row order of the summary table stable
+    tmp = out_json + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, out_json)
+
+
+def previous_seeds(out_json, label, sig, rerun):
+    """Per-seed results of an existing record with the same label and configuration."""
+    if rerun or not out_json or not os.path.exists(out_json):
+        return {}
+    with open(out_json, encoding="utf-8") as f:
+        records = json.load(f)
+    for rec in records:
+        if rec.get("label") != label:
+            continue
+        if signature(rec) != sig:
+            print(f"[stage2] existing record '{label}' has a different configuration -> it will be replaced", flush=True)
+            return {}
+        return {r["seed"]: dict(r, reused=True) for r in rec.get("per_seed", [])}
+    return {}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--official_dir", required=True)
@@ -96,13 +168,26 @@ def main():
     ap.add_argument("--out_json", default=None)
     ap.add_argument("--gpu_id", default="0")
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VALUE", help="extra overrides, e.g. max_seq_length=50")
+    ap.add_argument("--data_dir", default=None,
+                    help=f"processed data folder for the official loader (default {DEFAULT_DATA_DIR}, relative to cf_baselines/)")
+    ap.add_argument("--data_mode", default="tail10", help="tag stored in the JSON, e.g. tail10 | full")
+    ap.add_argument("--rerun", action="store_true", help="run every seed again even if --out_json already has it")
     args = ap.parse_args()
 
     off = os.path.abspath(args.official_dir)
     cf = os.path.join(off, "cf_baselines")
     base = read_official_defaults(os.path.join(cf, "run_backbone.py"))
+    data_dir = args.data_dir or DEFAULT_DATA_DIR
+    if not data_dir.endswith("/"):
+        data_dir += "/"  # the official loader concatenates data_dir + data_name + ".txt"
+    data_file = os.path.normpath(os.path.join(cf, data_dir, f"{args.data_name}.txt"))
+    if not os.path.exists(data_file):
+        ap.error(f"data file not found: {data_file}")
 
-    emb_name = args.emb_name or ("idonly" if args.mode == "id_only" else "emb")
+    default_emb = "idonly" if args.mode == "id_only" else "emb"
+    if args.data_mode != "tail10":
+        default_emb += f"_{args.data_mode}"  # keeps official output folders of the two data versions apart
+    emb_name = args.emb_name or default_emb
     n_emb_files = None
     if args.mode != "id_only":
         if not args.emb_dir:
@@ -110,13 +195,25 @@ def main():
         n_emb_files = link_embeddings(args.emb_dir, os.path.join(off, "datasets", "item_emb", args.data_name, emb_name))
 
     label = args.label or f"{args.model_name}_{args.mode}_{emb_name}"
+    record = {
+        "label": label, "paper_key": args.paper_key, "data_name": args.data_name, "data_mode": args.data_mode,
+        "data_dir": data_dir, "mode": args.mode, "model_name": args.model_name,
+        "emb_name": emb_name, "emb_dir": args.emb_dir, "n_emb_files": n_emb_files,
+        "params": {k: str(v) for k, v in base.items()}, "overrides": args.set,
+    }
+    done = previous_seeds(args.out_json, label, signature(record), args.rerun)
     per_seed = []
     for seed in args.seeds:
+        if seed in done:
+            print(f"[stage2] {label} seed={seed}: already in {args.out_json} -> reused", flush=True)
+            per_seed.append(done[seed])
+            continue
         p = dict(base)
         p.update({
             "model_name": args.model_name,
             "emb_model": emb_name,
             "data_name": args.data_name,
+            "data_dir": data_dir,
             "lm_embed": args.mode != "id_only",
             "emb_fusion": args.mode if args.mode != "id_only" else base.get("emb_fusion", "concat"),
             "seed": seed,
@@ -138,30 +235,22 @@ def main():
             raise RuntimeError(f"no new log in {folder}")
         log_path = max(logs, key=os.path.getmtime)
         metrics, n_epochs = parse_test_metrics(log_path)
-        rec = {"seed": seed, "metrics": metrics, "epochs_run": n_epochs, "log": log_path,
-               "seconds": round(time.time() - t0, 1)}
+        per_seed.append({"seed": seed, "metrics": metrics, "epochs_run": n_epochs, "log": log_path,
+                         "seconds": round(time.time() - t0, 1)})
         print(f"[stage2] {label} seed={seed} -> {metrics}", flush=True)
-        per_seed.append(rec)
+        if args.out_json:  # save after every seed so a disconnect loses at most one seed
+            mean, std = aggregate(per_seed)
+            save_record(args.out_json, dict(record, seeds=[r["seed"] for r in per_seed], per_seed=per_seed,
+                                            mean=mean, std=std, time=time.strftime("%Y-%m-%d %H:%M:%S")))
 
-    keys = per_seed[0]["metrics"].keys()
-    mean = {k: statistics.mean(r["metrics"][k] for r in per_seed) for k in keys}
-    std = {k: (statistics.stdev(r["metrics"][k] for r in per_seed) if len(per_seed) > 1 else 0.0) for k in keys}
-    record = {
-        "label": label, "paper_key": args.paper_key, "data_name": args.data_name, "mode": args.mode,
-        "emb_name": emb_name, "emb_dir": args.emb_dir, "n_emb_files": n_emb_files,
-        "params": {k: str(v) for k, v in base.items()}, "overrides": args.set,
-        "seeds": args.seeds, "per_seed": per_seed, "mean": mean, "std": std,
-        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    print(json.dumps({"label": label, "mean": mean, "std": std}, indent=2))
+    mean, std = aggregate(per_seed)
+    record.update(seeds=[r["seed"] for r in per_seed], per_seed=per_seed, mean=mean, std=std,
+                  time=time.strftime("%Y-%m-%d %H:%M:%S"))
     if args.out_json:
-        os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
-        data = []
-        if os.path.exists(args.out_json):
-            data = json.load(open(args.out_json, encoding="utf-8"))
-        data = [r for r in data if r.get("label") != label] + [record]
-        json.dump(data, open(args.out_json, "w", encoding="utf-8"), indent=2)
-        print(f"[stage2] appended to {args.out_json}")
+        save_record(args.out_json, record)
+    print(format_summary(record))
+    if args.out_json:
+        print(f"[stage2] saved -> {args.out_json}")
 
 
 if __name__ == "__main__":

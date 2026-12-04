@@ -174,6 +174,9 @@ def main():
     ap.add_argument("--workers", type=int, default=16, help="1 = official sequential behaviour")
     ap.add_argument("--max_seq_len", type=int, default=10,
                     help="official __main__ uses 10; 0 = no truncation (then no image filter / re-5-core either)")
+    ap.add_argument("--out_subdir", default="processed",
+                    help="output folder under datasets/ (official: processed). Use another folder (e.g. processed_full) "
+                         "for --max_seq_len 0: sids are renumbered, so sharing <DS>_image_pool would mix up images")
     ap.add_argument("--report", default=None, help="path of the JSON report")
     args = ap.parse_args()
 
@@ -181,7 +184,7 @@ def main():
     ds = args.dataset
     ds_dir = os.path.join(os.path.abspath(args.official_dir), "datasets")
     os.makedirs(os.path.join(ds_dir, "raw"), exist_ok=True)
-    os.makedirs(os.path.join(ds_dir, "processed"), exist_ok=True)
+    os.makedirs(os.path.join(ds_dir, args.out_subdir), exist_ok=True)
     os.chdir(ds_dir)  # the official code uses paths relative to datasets/
     sys.path.insert(0, ds_dir)
     P = importlib.import_module("preprocess_data")
@@ -204,7 +207,7 @@ def main():
 
     # 3) statistics before the official truncation (Checkpoint A)
     df = P.load_dataset_df(ds, rating_score=0.0)
-    report = {"dataset": ds, "workers": args.workers, "max_seq_len": args.max_seq_len}
+    report = {"dataset": ds, "workers": args.workers, "max_seq_len": args.max_seq_len, "out_subdir": args.out_subdir}
     report["raw_reviews_5core_file"] = frame_stats(df)
     df5 = P.iterative_5core(df, "user_id", "item_id")
     report["after_5core"] = frame_stats(df5)
@@ -217,7 +220,8 @@ def main():
     if args.workers > 1:
         fast_filter = make_parallel_filter(P, args.workers)
         P.filter_df_items_with_valid_images = fast_filter
-    seq_out = f"./processed/{ds}.txt"
+    out_dir = f"./{args.out_subdir}"
+    seq_out = f"{out_dir}/{ds}.txt"
     P.preprocess_sequential(
         df,
         output_path=seq_out,
@@ -238,12 +242,12 @@ def main():
     log(f"official output: {out}")
 
     # 5) official build_item_meta (title cleanup + user json)
-    item_csv = f"./processed/{ds}_item_meta.csv"
+    item_csv = f"{out_dir}/{ds}_item_meta.csv"
     B.filtering_csv_sep(item_csv, sep=B.SEPERATOR)
-    B.build_user_item_json(item_csv, seq_out, f"./processed/{ds}_meta.json")
+    B.build_user_item_json(item_csv, seq_out, f"{out_dir}/{ds}_meta.json")
 
     # 6) images (official naming: processed/<DS>_image_pool/<sid>.jpg)
-    report["images"] = download_images(D, item_csv, f"./processed/{ds}_image_pool", args.workers)
+    report["images"] = download_images(D, item_csv, f"{out_dir}/{ds}_image_pool", args.workers)
     log(f"images: {report['images']}")
     if report["images"]["missing_after"]:
         log("WARNING: some items have no image -> the official trainer will crash on them "

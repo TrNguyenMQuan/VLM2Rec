@@ -15,12 +15,23 @@ Also: official-style sampled metric (target vs 100 random negatives) and optiona
 Modes:
   * trained:  --adapter_path <.../hf_model> --item_emb_dir <results/vlm_item_emb/...>
   * vanilla:  no --adapter_path; item embeddings are generated with the official generate_item_embeddings
-              using the base model (tag given by --tag).
+              using the base model (tag given by --tag). The official function skips generation when the
+              table already exists under ./results (e.g. restored from Drive), so re-runs are cheap.
   * --selftest: checks the ranking maths on random data (no model, CPU ok).
+
+Memory / small-GPU notes (T4 OOM on 2026-12-04):
+  * The official VLEmbedder.forward runs the full causal-LM head, i.e. logits over the 151,936-token vocabulary
+    for EVERY prompt position (16 histories x ~900 tokens = 4.1 GiB) although only hidden_states[-1] is used.
+    User histories are therefore encoded with `light_forward` (same code, `logits_to_keep=1`). Hidden states do
+    not depend on it; the first batch is encoded both ways and compared (`equivalence_check` in the JSON).
+    `--official_forward` restores the original call.
+  * Users are encoded shortest-history first (less padding); metrics are order-independent.
+  * Progress is saved every --save_every batches to <out_json>.partial.pt and resumed after a disconnect.
 """
 
 import argparse
 import glob
+import hashlib
 import json
 import math
 import os
@@ -154,6 +165,42 @@ def selftest():
 
 
 # ----------------------------------------------------------------------------- official model glue
+def light_forward(embedder, inputs):
+    """Same result as the official ``VLEmbedder.forward`` (models.py) without the full-vocabulary LM head.
+
+    Official: ``self.model(**inputs, output_hidden_states=True)`` -> pool ``hidden_states[-1]`` at
+    ``attention_mask.sum(1) - 1`` -> L2-normalize. Here the HF model is asked for logits at the last position only
+    (``logits_to_keep=1``); the hidden states, hence the embeddings, are unchanged.
+    """
+    import torch
+
+    dev = next(embedder.model.parameters()).device
+    inputs = {k: v.to(dev) for k, v in inputs.items()}
+    out = embedder.model(**inputs, output_hidden_states=True, logits_to_keep=1)
+    last_hidden = embedder._get_last_hidden(out)
+    attn = inputs.get("attention_mask")
+    if attn is None:
+        last_idx = torch.full((last_hidden.size(0),), last_hidden.size(1) - 1, dtype=torch.long,
+                              device=last_hidden.device)
+    else:
+        last_idx = attn.sum(dim=1) - 1
+    return embedder._pooling(last_hidden, last_idx)
+
+
+def equivalence_check(embedder, inputs, atol=1e-3):
+    """Encode one (short) batch with the official forward and with light_forward; return the max abs difference."""
+    import torch
+
+    try:
+        ref = embedder(dict(inputs)).float()
+        new = light_forward(embedder, dict(inputs)).float()
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        return {"status": "skipped (OOM in the official forward)"}
+    diff = (ref - new).abs().max().item()
+    return {"status": "ok" if diff <= atol else "MISMATCH", "max_abs_diff": diff, "atol": atol}
+
+
 def load_item_table(item_emb_dir):
     import torch
 
@@ -186,13 +233,21 @@ def main():
     ap.add_argument("--paper_key", default="none", help="vanilla | sft | vlm2rec | none")
     ap.add_argument("--image_prompt", default="Describe this item image sequence in one word., ",
                     help="main.py/evaluate.py value (train.py alone uses no trailing space)")
-    ap.add_argument("--batch_size", type=int, default=16, help="users per forward pass")
+    ap.add_argument("--batch_size", type=int, default=16, help="users per forward pass (T4: 8)")
     ap.add_argument("--item_batch_size", type=int, default=8, help="official generate_item_embeddings batch")
     ap.add_argument("--max_users", type=int, default=0, help="0 = all test users")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--geometry", action="store_true")
     ap.add_argument("--save_user_emb", default=None)
     ap.add_argument("--out_json", default=None)
+    ap.add_argument("--official_forward", action="store_true",
+                    help="encode users with the official VLEmbedder.forward (full-vocabulary logits; needs more memory)")
+    ap.add_argument("--no_length_sort", action="store_true", help="keep file order instead of shortest-first")
+    ap.add_argument("--save_every", type=int, default=10, help="save encoding progress every N batches (0 = never)")
+    ap.add_argument("--no_resume", action="store_true", help="ignore <out_json>.partial.pt")
+    ap.add_argument("--mirror_results_to", default=None,
+                    help="if the item table had to be generated, copy <official_dir>/results there right away "
+                         "(e.g. a Drive folder), so a later disconnect does not lose it")
     args = ap.parse_args()
 
     if args.selftest:
@@ -201,6 +256,8 @@ def main():
     if not args.official_dir or not args.data_name:
         ap.error("--official_dir and --data_name are required (or use --selftest)")
 
+    # must be set before CUDA is initialised; reduces fragmentation on small GPUs (T4)
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import pandas as pd
     import torch
     from tqdm import tqdm
@@ -212,6 +269,7 @@ def main():
     save_user_emb = os.path.abspath(args.save_user_emb) if args.save_user_emb else None
     item_emb_dir = os.path.abspath(args.item_emb_dir) if args.item_emb_dir else None
     adapter_path = os.path.abspath(args.adapter_path) if args.adapter_path else None
+    mirror_to = os.path.abspath(args.mirror_results_to) if args.mirror_results_to else None
     os.chdir(off)  # official code writes ./results and caches ./pretrained_vlm relative to its root
     sys.path.insert(0, off)
     import utils as U  # official
@@ -242,6 +300,9 @@ def main():
     meta["sid"] = meta["sid"].astype(str)
     ds_obj = SRDataset.__new__(SRDataset)  # only use its prompt builders
     ds_obj.id2title = dict(zip(meta["sid"], meta["title"]))
+    if not args.no_length_sort:
+        # shortest text prompt first -> batches of similar length -> less padding / peak memory
+        users.sort(key=lambda u: (sum(len(str(ds_obj.id2title.get(str(x), ""))) for x in u[1][:-1]), len(u[1]), u[0]))
 
     # --- model (mirrors evaluate.main)
     processor = AutoProcessor.from_pretrained(args.model_name, trust_remote_code=True)
@@ -260,19 +321,43 @@ def main():
 
     # --- item table
     if item_emb_dir is None:
-        ns = SimpleNamespace(data_path=data_path, data_name=args.data_name, load_desc=args.tag, epochs=0,
-                             model_name=args.model_name, batch_size=args.item_batch_size, device=device)
-        U.generate_item_embeddings(ns, embedder, processor)
         item_emb_dir = os.path.abspath(
             f"./results/vlm_item_emb/{args.data_name}/{args.tag}/epoch_0/{args.model_name.replace('/', '_')}/")
+        n_before = len(glob.glob(os.path.join(item_emb_dir, "item_emb_*.pt")))
+        ns = SimpleNamespace(data_path=data_path, data_name=args.data_name, load_desc=args.tag, epochs=0,
+                             model_name=args.model_name, batch_size=args.item_batch_size, device=device)
+        U.generate_item_embeddings(ns, embedder, processor)  # official; skips generation if the table is complete
+        if mirror_to and n_before != math.ceil(len(meta) / args.item_batch_size):
+            import shutil
+
+            shutil.copytree("./results", mirror_to, dirs_exist_ok=True)
+            print(f"[fullrank] item table copied to {mirror_to}")
     table, n_files = load_item_table(item_emb_dir)
     n_items = table["fused_embeddings"].size(0)
     print(f"[fullrank] items={n_items} from {item_emb_dir} ({n_files} files); test users={len(users)}/{n_all}")
+    if n_items != len(meta):
+        raise RuntimeError(f"item table has {n_items} rows but {args.data_name}_item_meta.csv has {len(meta)} items "
+                           "-> table is incomplete or belongs to another data version; delete it and re-run")
 
     # --- encode test histories with the official prompt/collate code
-    text_chunks, img_chunks = [], []
+    encode = embedder if args.official_forward else (lambda inp: light_forward(embedder, inp))
+    starts = list(range(0, len(users), args.batch_size))
+    sig = hashlib.sha1(json.dumps({
+        "users": [u for u, _ in users], "model": args.model_name, "adapter": adapter_path,
+        "image_prompt": args.image_prompt, "batch_size": args.batch_size, "data_path": data_path,
+    }).encode()).hexdigest()
+    part_path = f"{out_json}.partial.pt" if (out_json and args.save_every > 0) else None
+    text_chunks, img_chunks, start_b, equiv = [], [], 0, None
+    if part_path and os.path.exists(part_path) and not args.no_resume:
+        st = torch.load(part_path)
+        if st.get("sig") == sig:
+            text_chunks, img_chunks, start_b, equiv = st["text"], st["img"], st["next_batch"], st.get("equiv")
+            print(f"[fullrank] resuming from {part_path}: batch {start_b}/{len(starts)}")
+        else:
+            print(f"[fullrank] ignoring {part_path} (different users/model/settings)")
     t_enc = time.time()
-    for s in tqdm(range(0, len(users), args.batch_size), desc="encode users"):
+    for b in tqdm(range(start_b, len(starts)), desc="encode users", initial=start_b, total=len(starts)):
+        s = starts[b]
         batch_users = users[s:s + args.batch_size]
         prompts, msgs = [], []
         for _, seq in batch_users:
@@ -285,10 +370,22 @@ def main():
         batch = {"input_titles": prompts, "chat_texts": chat, "image_inputs": imgs}
         input_images, input_texts = U.process_inputs_eval(batch, processor)
         with torch.no_grad():
-            te = embedder({k: v for k, v in input_texts.items()})
-            ve = embedder({k: v for k, v in input_images.items()})
+            if equiv is None and not args.official_forward:
+                # first (= shortest) batch: prove light_forward == official forward before relying on it
+                equiv = {"text": equivalence_check(embedder, input_texts),
+                         "image": equivalence_check(embedder, input_images)}
+                print(f"[fullrank] equivalence check light vs official forward: {equiv}")
+                if any(v["status"] == "MISMATCH" for v in equiv.values()):
+                    raise RuntimeError("light_forward differs from the official forward -> re-run with --official_forward")
+            te = encode({k: v for k, v in input_texts.items()})
+            ve = encode({k: v for k, v in input_images.items()})
         text_chunks.append(te.float().cpu())
         img_chunks.append(ve.float().cpu())
+        if part_path and ((b + 1) % args.save_every == 0) and b + 1 < len(starts):
+            os.makedirs(os.path.dirname(part_path), exist_ok=True)
+            torch.save({"sig": sig, "text": text_chunks, "img": img_chunks, "next_batch": b + 1, "equiv": equiv},
+                       part_path + ".tmp")
+            os.replace(part_path + ".tmp", part_path)
     enc_sec = time.time() - t_enc
     e_text = torch.cat(text_chunks)
     e_img = torch.cat(img_chunks)
@@ -328,6 +425,10 @@ def main():
         "main_key": main_key, "main": results[main_key], "dropout_N@20_masked_dot": dropout,
         "sampled100_FUSION_dot": sampled, "all": results, "geometry": geo,
         "encode_seconds": round(enc_sec, 1), "seconds": round(time.time() - t0, 1),
+        "batch_size": args.batch_size, "resumed_from_batch": start_b,
+        "user_forward": "official" if args.official_forward else "light (logits_to_keep=1)",
+        "equivalence_check": equiv, "length_sorted": not args.no_length_sort,
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "versions": {"torch": torch.__version__},
     }
     try:
@@ -347,6 +448,8 @@ def main():
         with open(out_json, "w", encoding="utf-8") as f:
             json.dump(record, f, indent=2)
         print(f"[fullrank] -> {out_json}")
+    if part_path and os.path.exists(part_path):
+        os.remove(part_path)
 
 
 if __name__ == "__main__":
