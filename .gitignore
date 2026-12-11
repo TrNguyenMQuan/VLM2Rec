@@ -28,3 +28,7 @@ runs/**/*.npy
 
 # OS
 .DS_Store
+
+server
+
+docs/

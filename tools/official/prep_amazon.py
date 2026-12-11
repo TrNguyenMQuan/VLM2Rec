@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Prepare one Amazon-2014 dataset with the OFFICIAL VLM2Rec preprocessing code (audit branch).
-
-It imports and calls the official functions from a *working copy* of the release
-(<official_dir>/datasets/{preprocess_data,build_item_meta,download_img_pool}.py) and keeps
-their semantics. Differences from running the official scripts by hand:
-  * per-category metadata (meta_<Category>.json.gz, ~0.1-1 GB) instead of the 3.36 GB global file;
-  * image-URL validation and image download run in a thread pool (--workers 1 = official sequential);
-  * it also computes "Checkpoint A" statistics (5-core + metadata join, before truncation) to compare
-    with the paper's dataset table, and writes a JSON report.
-
-Usage (Colab, CPU runtime is enough):
-  python tools/official/prep_amazon.py --official_dir /content/work/official --dataset Beauty \
-      --workers 16 --report /content/drive/MyDrive/VLM2Rec_work/audit_results/prep_report_Beauty.json
-"""
 
 import argparse
 import gzip
@@ -28,7 +14,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 SNAP = "https://snap.stanford.edu/data/amazon/productGraph/categoryFiles"
-# official dataset name -> Amazon 2014 category file stem
 CATEGORY = {
     "Beauty": "Beauty",
     "Toys_and_Games": "Toys_and_Games",
@@ -94,12 +79,11 @@ def file_stats(seq_txt):
         "interactions": inter,
         "avg_len": round(inter / users, 2) if users else 0.0,
         "min_len": min_len,
-        "users_lt3_items": None,  # filled below
+        "users_lt3_items": None,
     }
 
 
-def make_parallel_filter(P, workers):
-    """Same semantics as P.filter_df_items_with_valid_images, but concurrent."""
+def make_parallel_filter(P, workers, retries, backoff):
     from tqdm import tqdm
 
     def _filter(df, item_col="item_id"):
@@ -109,20 +93,47 @@ def make_parallel_filter(P, workers):
         with ThreadPoolExecutor(max_workers=workers) as ex:
             oks = list(tqdm(ex.map(P.is_image_valid, urls), total=len(urls),
                             desc=f"Validate Image URLs (x{workers})"))
+        first_invalid = sum(not ok for ok in oks)
+        rounds = []
+        for r in range(1, retries + 1):
+            todo = [k for k, ok in enumerate(oks) if not ok]
+            if not todo:
+                break
+            time.sleep(backoff * r)
+            with ThreadPoolExecutor(max_workers=max(1, min(4, workers))) as ex:
+                again = list(ex.map(P.is_image_valid, [urls[k] for k in todo]))
+            for k, ok in zip(todo, again):
+                oks[k] = ok
+            rounds.append({"round": r, "checked": len(todo), "recovered": sum(again)})
         valid = [i for i, ok in zip(items, oks) if ok]
-        n_invalid = len(items) - len(valid)
-        print(f"\n[IMG FILTER] valid: {len(valid)}, invalid: {n_invalid}")
+        invalid_items = sorted(str(i) for i, ok in zip(items, oks) if not ok)
+        print(f"\n[IMG FILTER] valid: {len(valid)}, invalid: {len(invalid_items)} (first pass invalid: {first_invalid})")
         df_filtered = df[df[item_col].isin(valid)]
         print(f"[IMG FILTER] df size before={len(df)}, after={len(df_filtered)}")
-        _filter.last = {"valid": len(valid), "invalid": n_invalid}
+        _filter.last = {
+            "valid": len(valid),
+            "invalid": len(invalid_items),
+            "first_pass_invalid": first_invalid,
+            "retry_rounds": rounds,
+            "invalid_items": invalid_items,
+        }
         return df_filtered
 
     _filter.last = None
     return _filter
 
 
+def sha256_file(path):
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def download_images(D, csv_path, image_dir, workers):
-    """Same per-item logic as download_img_pool.download_images_from_csv, but concurrent."""
     import csv
 
     from PIL import Image
@@ -149,7 +160,7 @@ def download_images(D, csv_path, image_dir, workers):
             img = Image.open(io.BytesIO(resp.content)).convert("RGB")
             img.save(save_path)
             return "ok", None
-        except Exception as e:  # noqa: BLE001 - mirror official broad except
+        except Exception as e:
             return "fail", f"{row['sid']} {url} {e}"
 
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -178,6 +189,11 @@ def main():
                     help="output folder under datasets/ (official: processed). Use another folder (e.g. processed_full) "
                          "for --max_seq_len 0: sids are renumbered, so sharing <DS>_image_pool would mix up images")
     ap.add_argument("--report", default=None, help="path of the JSON report")
+    ap.add_argument("--url_retries", type=int, default=3,
+                    help="re-check URLs that failed the official one-shot check this many times; 0 = official behaviour")
+    ap.add_argument("--url_backoff", type=float, default=5.0, help="seconds slept before retry round r is backoff*r")
+    ap.add_argument("--expect", default=None, metavar="USERS,ITEMS,INTERACTIONS",
+                    help="expected official output, e.g. 19757,9311,137300; the report records whether it matches")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -185,19 +201,17 @@ def main():
     ds_dir = os.path.join(os.path.abspath(args.official_dir), "datasets")
     os.makedirs(os.path.join(ds_dir, "raw"), exist_ok=True)
     os.makedirs(os.path.join(ds_dir, args.out_subdir), exist_ok=True)
-    os.chdir(ds_dir)  # the official code uses paths relative to datasets/
+    os.chdir(ds_dir)
     sys.path.insert(0, ds_dir)
     P = importlib.import_module("preprocess_data")
     B = importlib.import_module("build_item_meta")
     D = importlib.import_module("download_img_pool")
 
     cat = CATEGORY[ds]
-    # 1) raw files (same file names as the official download_data.sh)
     download(f"{SNAP}/reviews_{cat}_5.json.gz", f"./raw/{ds}.json.gz")
     gunzip(f"./raw/{ds}.json.gz", f"./raw/{ds}.json")
     download(f"{SNAP}/meta_{cat}.json.gz", f"./raw/meta_{cat}.json.gz")
 
-    # 2) metadata CSV via the official parser (it always writes ./raw/metadata.csv)
     meta_csv = f"./raw/metadata_{ds}.csv"
     if not os.path.exists(meta_csv):
         log("parse metadata with official load_metadata_df (ast.literal_eval per line) ...")
@@ -205,7 +219,6 @@ def main():
         os.replace("./raw/metadata.csv", meta_csv)
     meta = P.load_metadata_csv(meta_csv)
 
-    # 3) statistics before the official truncation (Checkpoint A)
     df = P.load_dataset_df(ds, rating_score=0.0)
     report = {"dataset": ds, "workers": args.workers, "max_seq_len": args.max_seq_len, "out_subdir": args.out_subdir}
     report["raw_reviews_5core_file"] = frame_stats(df)
@@ -215,10 +228,9 @@ def main():
     report["checkpoint_A"] = frame_stats(dfa)
     log(f"Checkpoint A: {report['checkpoint_A']}")
 
-    # 4) official preprocessing (same call as preprocess_data.py __main__)
     fast_filter = None
-    if args.workers > 1:
-        fast_filter = make_parallel_filter(P, args.workers)
+    if args.workers > 1 or args.url_retries > 0:
+        fast_filter = make_parallel_filter(P, args.workers, args.url_retries, args.url_backoff)
         P.filter_df_items_with_valid_images = fast_filter
     out_dir = f"./{args.out_subdir}"
     seq_out = f"{out_dir}/{ds}.txt"
@@ -238,15 +250,21 @@ def main():
     out = file_stats(seq_out)
     with open(seq_out, encoding="utf-8") as f:
         out["users_lt3_items"] = sum(1 for line in f if len(line.split()) - 1 < 3)
+    out["sha256"] = sha256_file(seq_out)
     report["official_output"] = out
     log(f"official output: {out}")
+    if args.expect:
+        want = [int(x) for x in args.expect.split(",")]
+        got = [out["users"], out["items"], out["interactions"]]
+        report["expected"] = {"users": want[0], "items": want[1], "interactions": want[2], "matches": got == want}
+        if got != want:
+            log(f"WARNING: official output {got} != expected {want} -> different data version")
 
-    # 5) official build_item_meta (title cleanup + user json)
     item_csv = f"{out_dir}/{ds}_item_meta.csv"
     B.filtering_csv_sep(item_csv, sep=B.SEPERATOR)
     B.build_user_item_json(item_csv, seq_out, f"{out_dir}/{ds}_meta.json")
+    report["item_meta_sha256"] = sha256_file(item_csv)
 
-    # 6) images (official naming: processed/<DS>_image_pool/<sid>.jpg)
     report["images"] = download_images(D, item_csv, f"{out_dir}/{ds}_image_pool", args.workers)
     log(f"images: {report['images']}")
     if report["images"]["missing_after"]:

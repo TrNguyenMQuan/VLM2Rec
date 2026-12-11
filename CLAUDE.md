@@ -6,6 +6,7 @@ Re-implement arXiv:2603.17450v3 "VLM2Rec: Resolving Modality Collapse in Vision-
 ## Language
 - Talk to the user in **Vietnamese**. Code, identifiers, comments, docstrings, commit messages: English.
 - User-facing docs (`PLAN.md`, `docs/STATUS.md`, `docs/SESSION_LOG.md`, `docs/DECISIONS.md`, `docs/RESULTS.md`): Vietnamese. Technical references (`docs/PAPER_NOTES.md`, `docs/REFERENCE_CODE_NOTES.md`): English.
+- Definition and explain clearly the English Abbreviation
 
 ## Session protocol
 **Start:** the current state is imported at the bottom of this file (`docs/STATUS.md`). Continue from its "Việc tiếp theo" unless the user says otherwise. Before touching a method detail, look it up in `docs/PAPER_NOTES.md` / `docs/REFERENCE_CODE_NOTES.md` instead of recalling it; before making a choice, check `docs/DECISIONS.md` and don't reopen CLOSED items.
@@ -18,14 +19,15 @@ Re-implement arXiv:2603.17450v3 "VLM2Rec: Resolving Modality Collapse in Vision-
 
 ## Hard rules
 - `paper/` and `third_party/` are read-only references. Never modify `third_party/`, and never import it from `src/vlm2rec/`; re-implement there (tests may transcribe reference formulas).
-- Exception (branch `explore/official-code`, user-approved 2026-11-25): the official code may be *run* to audit it, but only from a working copy outside the repo (Colab `/content/work/official`) via `tools/official/*` and `notebooks/official/*`. Do not run it on the Mac without asking.
+- Exception (branch `explore/official-code`, user-approved 2026-11-25): the official code may be *run* to audit it, but only from a working copy outside the repo (Colab `/content/work/official`, or the equivalent under `/kaggle/working` since 2026-12-11) via `tools/official/*` and `notebooks/official/*`. Do not run it on the Mac without asking.
 - No number goes into `docs/RESULTS.md` without a run dir `runs/<run_id>/` holding `config.yaml` + `metrics.json` + `env.json`. Paper numbers are labelled "paper".
 - Every knob where paper ≠ code is a config flag; record which value each run used.
 - Deterministic preprocessing (stable sorts, fixed seeds); log content hashes of processed data.
-- Mac is for development, data, Stage 2, smoke tests and few-shot only. Never launch a > 30 min Stage-1 job on the Mac without asking. Final numbers come from CUDA.
+- Mac is for light work only (see "Compute"). Never launch a > 30 min job on the Mac without asking. Final numbers come from CUDA.
 - Docker on macOS has no GPU/MPS → the container (`docker/Dockerfile.cuda`) is for CUDA hosts only.
 - Never commit `data/`, `artifacts/`, checkpoints, embeddings, `.env`, or API keys.
 - Ask before: spending money (cloud GPU), using the user's API keys/tokens (TMDB, HF, W&B), deleting data/artifacts/runs, `git push`, creating remote repos.
+- Code: No comment when coding
 
 ## Environment
 - Mac: Apple M4 Pro, 24 GB unified memory, macOS 26, `uv` 0.10, Docker 29, ~255 GB free disk. No conda.
@@ -34,6 +36,17 @@ Re-implement arXiv:2603.17450v3 "VLM2Rec: Resolving Modality Collapse in Vision-
 - Commands (fill in as they are built):
   - tests: `uv run pytest -q`
   - lint: `uv run ruff check src tests`
+
+## Compute: Mac (light work) + Kaggle (GPU)
+Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
+
+- **Workflow:** Claude writes notebooks/scripts in the repo; the user runs them on Kaggle (the repo is public, so `git clone` needs no token). Using `kaggle.json` or `kaggle kernels push` falls under the ask-before-tokens rule.
+- **Fine on the Mac:** code, unit tests, data prep, loss debugging, Stage-1 smoke test on a tiny subset (K_u=64, a few steps), Stage 2 SASRec, aggregating runs (mean, std, paired differences).
+- **Too heavy for the Mac (use Kaggle; ask before running locally):** few-shot Stage 1 (est. 1.5–3 h/run), Amazon Vanilla item-table extraction (overnight), anything else likely to exceed 30 min.
+- **Warn the user** whenever a plan exceeds what Kaggle can do: two separate T4s (~15 GB each, memory is not pooled), no native bf16, 12 h per session, ~30 GPU-hours per week, 20 GB in `/kaggle/working`.
+- **D-18 (decided 2026-12-11):** Stage-1 training on T4 uses emulated bf16 for the Beauty K_u=1024 gate; the first run measures the time. Full-data Stage-1 runs do not fit Kaggle's 12 h limit without step-level resume.
+- **Checkpoints:** every epoch (every N steps when an epoch is long): LoRA adapter only (not the base model), optimizer state, RNG state, data order, seed, config, logs. Keep the base-model cache out of `/kaggle/working`.
+- **Always report commands:** list each command you ran or the user needs to run, with what it does (in Vietnamese).
 
 ## Repo map
 - `PLAN.md` — phases, gates, experiment matrix, debug ladder.

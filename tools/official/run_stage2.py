@@ -1,30 +1,4 @@
 #!/usr/bin/env python3
-"""Run the OFFICIAL Stage-2 backbone (cf_baselines/main.py) with the official default hyper-parameters.
-
-Defaults are read (without importing) from cf_baselines/run_backbone.py (`Params` + first value of
-`search_space`), then overridden per mode:
-  id_only        -> lm_embed False            (pure ID SASRec; paper row "SASRec")
-  concat         -> lm_embed True, emb_fusion concat         (official default: [ID || W e_i])
-  modality_only  -> lm_embed True, emb_fusion modality_only  (paper text: adapter W e_i only)
-  add            -> lm_embed True, emb_fusion add
-
-Item embeddings (item_emb_*.pt written by the official generate_item_embeddings) are copied to
-<official>/datasets/item_emb/<DS>/<emb_name>/ which is where the official loader looks.
-The final test metrics are parsed from the official log and stored in --out_json (one record per --label).
-
-Data version: --data_dir points the official loader to another processed folder (it reads
-<data_dir><data_name>.txt), e.g. ../datasets/processed_full/ for the untruncated data written by
-`prep_amazon.py --max_seq_len 0 --out_subdir processed_full`. --data_mode is only a tag stored in the JSON.
-
-Resume: the record is saved after every seed. A re-run with the same label and the same configuration
-re-uses the seeds already in --out_json and only runs the missing ones (--rerun forces all seeds).
-
-Example:
-  python tools/official/run_stage2.py --official_dir /content/work/official --data_name Beauty \
-      --mode modality_only --emb_dir /content/work/official/results/vlm_item_emb/Beauty/vanilla/epoch_0/Qwen_Qwen2.5-VL-3B-Instruct \
-      --emb_name vanilla --label VLM_Vanilla_plug_modality_only --paper_key vanilla_plug \
-      --seeds 42 43 44 45 46 --out_json /content/drive/MyDrive/VLM2Rec_work/audit_results/stage2_Beauty.json
-"""
 
 import argparse
 import ast
@@ -40,7 +14,7 @@ import time
 
 MODES = ("id_only", "concat", "modality_only", "add")
 SHOW = ("H@10", "H@20", "N@10", "N@20")
-DEFAULT_DATA_DIR = "../datasets/processed/"  # official Params.data_dir (relative to cf_baselines/)
+DEFAULT_DATA_DIR = "../datasets/processed/"
 
 
 def read_official_defaults(run_backbone_py):
@@ -92,7 +66,6 @@ def parse_test_metrics(log_path):
 
 
 def signature(rec):
-    """What must be identical for per-seed results of an existing record to be re-used."""
     return {
         "mode": rec.get("mode"), "emb_name": rec.get("emb_name"), "emb_dir": rec.get("emb_dir"),
         "n_emb_files": rec.get("n_emb_files"), "data_name": rec.get("data_name"),
@@ -109,7 +82,6 @@ def aggregate(per_seed):
 
 
 def format_summary(record):
-    """Compact per-seed table + mean ± std (printed last, so `| tail -n 15` shows it)."""
     head = (f"[stage2] {record['label']}  data={record.get('data_mode')}  mode={record['mode']}  "
             f"seeds={len(record['per_seed'])}")
     lines = [head]
@@ -131,7 +103,7 @@ def save_record(out_json, record):
     if idx is None:
         data.append(record)
     else:
-        data[idx] = record  # update in place: keeps the row order of the summary table stable
+        data[idx] = record
     tmp = out_json + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
@@ -139,7 +111,6 @@ def save_record(out_json, record):
 
 
 def previous_seeds(out_json, label, sig, rerun):
-    """Per-seed results of an existing record with the same label and configuration."""
     if rerun or not out_json or not os.path.exists(out_json):
         return {}
     with open(out_json, encoding="utf-8") as f:
@@ -179,14 +150,14 @@ def main():
     base = read_official_defaults(os.path.join(cf, "run_backbone.py"))
     data_dir = args.data_dir or DEFAULT_DATA_DIR
     if not data_dir.endswith("/"):
-        data_dir += "/"  # the official loader concatenates data_dir + data_name + ".txt"
+        data_dir += "/"
     data_file = os.path.normpath(os.path.join(cf, data_dir, f"{args.data_name}.txt"))
     if not os.path.exists(data_file):
         ap.error(f"data file not found: {data_file}")
 
     default_emb = "idonly" if args.mode == "id_only" else "emb"
     if args.data_mode != "tail10":
-        default_emb += f"_{args.data_mode}"  # keeps official output folders of the two data versions apart
+        default_emb += f"_{args.data_mode}"
     emb_name = args.emb_name or default_emb
     n_emb_files = None
     if args.mode != "id_only":
@@ -238,7 +209,7 @@ def main():
         per_seed.append({"seed": seed, "metrics": metrics, "epochs_run": n_epochs, "log": log_path,
                          "seconds": round(time.time() - t0, 1)})
         print(f"[stage2] {label} seed={seed} -> {metrics}", flush=True)
-        if args.out_json:  # save after every seed so a disconnect loses at most one seed
+        if args.out_json:
             mean, std = aggregate(per_seed)
             save_record(args.out_json, dict(record, seeds=[r["seed"] for r in per_seed], per_seed=per_seed,
                                             mean=mean, std=std, time=time.strftime("%Y-%m-%d %H:%M:%S")))

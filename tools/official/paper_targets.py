@@ -1,11 +1,3 @@
-"""Paper target numbers (arXiv:2603.17450v3) used to compare runs of the official code.
-
-Values are copied from docs/PAPER_NOTES.md (main table = tables/perf_task2.tex).
-Metric order everywhere: H@10, H@20, N@10, N@20.
-Dataset keys use the official code's names: Beauty, Toys_and_Games, Sports, Clothing.
-ML-1M is omitted because the official release cannot preprocess it.
-"""
-
 METRICS = ("H@10", "H@20", "N@10", "N@20")
 
 
@@ -13,7 +5,6 @@ def _m(*vals):
     return dict(zip(METRICS, vals))
 
 
-# Checkpoint A = 5-core + join with metadata having title & image URL, before truncation.
 DATA_STATS = {
     "Toys_and_Games": {"users": 19406, "items": 11842, "interactions": 166230, "avg_len": 8.6},
     "Beauty": {"users": 22363, "items": 12077, "interactions": 198064, "avg_len": 8.9},
@@ -21,16 +12,13 @@ DATA_STATS = {
     "Clothing": {"users": 39387, "items": 22445, "interactions": 270319, "avg_len": 6.9},
 }
 
-# paper_key -> dataset -> metrics
 TARGETS = {
-    # ID-only backbone
     "sasrec": {
         "Toys_and_Games": _m(0.0904, 0.1221, 0.0524, 0.0602),
         "Beauty": _m(0.0713, 0.1053, 0.0397, 0.0483),
         "Clothing": _m(0.0402, 0.0648, 0.0198, 0.0260),
         "Sports": _m(0.0428, 0.0648, 0.0240, 0.0294),
     },
-    # VLM2Rec setting (no SR backbone, full ranking by sequence-item similarity)
     "vanilla": {
         "Toys_and_Games": _m(0.0843, 0.1197, 0.0481, 0.0570),
         "Beauty": _m(0.0674, 0.1054, 0.0351, 0.0442),
@@ -49,7 +37,6 @@ TARGETS = {
         "Clothing": _m(0.0553, 0.0875, 0.0290, 0.0370),
         "Sports": _m(0.0585, 0.0904, 0.0316, 0.0396),
     },
-    # VLM2Rec_plug setting (SASRec backbone)
     "vanilla_plug": {
         "Toys_and_Games": _m(0.0841, 0.1178, 0.0491, 0.0577),
         "Beauty": _m(0.0685, 0.1031, 0.0374, 0.0463),
@@ -68,9 +55,12 @@ TARGETS = {
         "Clothing": _m(0.0540, 0.0823, 0.0276, 0.0345),
         "Sports": _m(0.0566, 0.0849, 0.0307, 0.0378),
     },
+    "vlm2rec_plug_k1024": {
+        "Toys_and_Games": {"N@20": 0.0721},
+        "Beauty": {"N@20": 0.0662},
+    },
 }
 
-# Dropout test, VLM2Rec setting, N@20 — read off Fig. 1 (approximate, +-0.001). Beauty only.
 DROPOUT_N20 = {
     "Beauty": {
         "vanilla": {"TEXT": 0.045, "VISION": 0.042, "FUSION": 0.0442},

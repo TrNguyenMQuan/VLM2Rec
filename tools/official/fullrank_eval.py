@@ -1,33 +1,4 @@
 #!/usr/bin/env python3
-"""Full-ranking Stage-1 evaluation ("VLM2Rec setting") for the OFFICIAL encoder.
-
-Why: the official evaluate.py ranks the target against 100 sampled negatives, while the paper reports
-full ranking over all items. This script reuses the official code (models.VLEmbedder, dataset.SRDataset
-prompt builders, utils._build_messages / process_inputs_eval / generate_item_embeddings) and ranks ALL items.
-
-Reported variants (paper-comparable one = FUSION|masked|dot):
-  modality  TEXT / VISION / FUSION  -> sequence embedding e_u^T, e_u^V or e_u^T+e_u^V vs the FUSED item table
-                                       (= the paper's dropout test, Fig. 1)
-  mask      masked / unmasked       -> history items (except the target) removed from the ranking or not
-  score     dot / cosine            -> official code uses dot products of un-normalized fused sums
-Also: official-style sampled metric (target vs 100 random negatives) and optional geometry (U, S).
-
-Modes:
-  * trained:  --adapter_path <.../hf_model> --item_emb_dir <results/vlm_item_emb/...>
-  * vanilla:  no --adapter_path; item embeddings are generated with the official generate_item_embeddings
-              using the base model (tag given by --tag). The official function skips generation when the
-              table already exists under ./results (e.g. restored from Drive), so re-runs are cheap.
-  * --selftest: checks the ranking maths on random data (no model, CPU ok).
-
-Memory / small-GPU notes (T4 OOM on 2026-12-04):
-  * The official VLEmbedder.forward runs the full causal-LM head, i.e. logits over the 151,936-token vocabulary
-    for EVERY prompt position (16 histories x ~900 tokens = 4.1 GiB) although only hidden_states[-1] is used.
-    User histories are therefore encoded with `light_forward` (same code, `logits_to_keep=1`). Hidden states do
-    not depend on it; the first batch is encoded both ways and compared (`equivalence_check` in the JSON).
-    `--official_forward` restores the original call.
-  * Users are encoded shortest-history first (less padding); metrics are order-independent.
-  * Progress is saved every --save_every batches to <out_json>.partial.pt and resumed after a disconnect.
-"""
 
 import argparse
 import glob
@@ -44,9 +15,7 @@ from types import SimpleNamespace
 KS = (5, 10, 20)
 
 
-# ----------------------------------------------------------------------------- ranking maths
 def rank_metrics(seq, items, targets, hist, ks=KS, mask=True, cosine=False, chunk=512):
-    """seq (U,d), items (I,d), targets LongTensor (U,) 0-based rows, hist: list of lists of 0-based rows."""
     import torch
     import torch.nn.functional as F
 
@@ -80,7 +49,6 @@ def rank_metrics(seq, items, targets, hist, ks=KS, mask=True, cosine=False, chun
 
 
 def sampled_metrics(fused_seq, fused_items, targets, full_seqs, n_neg=100, ks=KS, seed=42):
-    """Official-style: target vs n_neg random items not in the user's whole sequence (dot product)."""
     import torch
 
     rng = random.Random(seed)
@@ -105,7 +73,6 @@ def sampled_metrics(fused_seq, fused_items, targets, full_seqs, n_neg=100, ks=KS
 
 
 def geometry(user_vec, item_vec, targets, n_neg=100, n_pairs=50000, seed=42):
-    """Wang & Isola uniformity + paper's separability S = A_neg / A_pos (vectors L2-normalized)."""
     import torch
     import torch.nn.functional as F
 
@@ -113,7 +80,6 @@ def geometry(user_vec, item_vec, targets, n_neg=100, n_pairs=50000, seed=42):
     u = F.normalize(user_vec.float().cpu(), dim=-1)
     it = F.normalize(item_vec.float().cpu(), dim=-1)
     nu, ni = u.size(0), it.size(0)
-    # for unit vectors ||a-b||^2 = 2 - 2 a.b ; chunked to keep memory small
     a_pos = (2 - 2 * (u * it[targets.cpu()]).sum(-1)).mean().item()
     neg_idx = torch.randint(0, ni, (nu, n_neg), generator=g)
     neg_sum = 0.0
@@ -164,14 +130,7 @@ def selftest():
     print("selftest OK: rank_metrics matches brute-force argsort (mask x cosine); sampled/geometry run")
 
 
-# ----------------------------------------------------------------------------- official model glue
 def light_forward(embedder, inputs):
-    """Same result as the official ``VLEmbedder.forward`` (models.py) without the full-vocabulary LM head.
-
-    Official: ``self.model(**inputs, output_hidden_states=True)`` -> pool ``hidden_states[-1]`` at
-    ``attention_mask.sum(1) - 1`` -> L2-normalize. Here the HF model is asked for logits at the last position only
-    (``logits_to_keep=1``); the hidden states, hence the embeddings, are unchanged.
-    """
     import torch
 
     dev = next(embedder.model.parameters()).device
@@ -188,7 +147,6 @@ def light_forward(embedder, inputs):
 
 
 def equivalence_check(embedder, inputs, atol=1e-3):
-    """Encode one (short) batch with the official forward and with light_forward; return the max abs difference."""
     import torch
 
     try:
@@ -256,7 +214,6 @@ def main():
     if not args.official_dir or not args.data_name:
         ap.error("--official_dir and --data_name are required (or use --selftest)")
 
-    # must be set before CUDA is initialised; reduces fragmentation on small GPUs (T4)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     import pandas as pd
     import torch
@@ -270,18 +227,17 @@ def main():
     item_emb_dir = os.path.abspath(args.item_emb_dir) if args.item_emb_dir else None
     adapter_path = os.path.abspath(args.adapter_path) if args.adapter_path else None
     mirror_to = os.path.abspath(args.mirror_results_to) if args.mirror_results_to else None
-    os.chdir(off)  # official code writes ./results and caches ./pretrained_vlm relative to its root
+    os.chdir(off)
     sys.path.insert(0, off)
-    import utils as U  # official
-    from dataset import SRDataset  # official
-    from models import VLEmbedder  # official
+    import utils as U
+    from dataset import SRDataset
+    from models import VLEmbedder
     from peft import PeftModel
     from transformers import AutoProcessor
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     img_dir = os.path.join(data_path, f"{args.data_name}_image_pool")
 
-    # --- data (mirrors SRDataset mode="test": history seq[:-1], target seq[-1], users with >=3 items)
     users = []
     with open(os.path.join(data_path, f"{args.data_name}.txt"), encoding="utf-8") as f:
         for line in f:
@@ -298,13 +254,11 @@ def main():
         users = [users[i] for i in keep]
     meta = pd.read_csv(os.path.join(data_path, f"{args.data_name}_item_meta.csv"))
     meta["sid"] = meta["sid"].astype(str)
-    ds_obj = SRDataset.__new__(SRDataset)  # only use its prompt builders
+    ds_obj = SRDataset.__new__(SRDataset)
     ds_obj.id2title = dict(zip(meta["sid"], meta["title"]))
     if not args.no_length_sort:
-        # shortest text prompt first -> batches of similar length -> less padding / peak memory
         users.sort(key=lambda u: (sum(len(str(ds_obj.id2title.get(str(x), ""))) for x in u[1][:-1]), len(u[1]), u[0]))
 
-    # --- model (mirrors evaluate.main)
     processor = AutoProcessor.from_pretrained(args.model_name, trust_remote_code=True)
     embedder = VLEmbedder(
         args.model_name, pooling_type="last", use_lora=False, padding_side="right", target_modules="auto",
@@ -319,14 +273,13 @@ def main():
     else:
         print("[fullrank] no adapter -> VLM_Vanilla")
 
-    # --- item table
     if item_emb_dir is None:
         item_emb_dir = os.path.abspath(
             f"./results/vlm_item_emb/{args.data_name}/{args.tag}/epoch_0/{args.model_name.replace('/', '_')}/")
         n_before = len(glob.glob(os.path.join(item_emb_dir, "item_emb_*.pt")))
         ns = SimpleNamespace(data_path=data_path, data_name=args.data_name, load_desc=args.tag, epochs=0,
                              model_name=args.model_name, batch_size=args.item_batch_size, device=device)
-        U.generate_item_embeddings(ns, embedder, processor)  # official; skips generation if the table is complete
+        U.generate_item_embeddings(ns, embedder, processor)
         if mirror_to and n_before != math.ceil(len(meta) / args.item_batch_size):
             import shutil
 
@@ -339,7 +292,6 @@ def main():
         raise RuntimeError(f"item table has {n_items} rows but {args.data_name}_item_meta.csv has {len(meta)} items "
                            "-> table is incomplete or belongs to another data version; delete it and re-run")
 
-    # --- encode test histories with the official prompt/collate code
     encode = embedder if args.official_forward else (lambda inp: light_forward(embedder, inp))
     starts = list(range(0, len(users), args.batch_size))
     sig = hashlib.sha1(json.dumps({
@@ -371,7 +323,6 @@ def main():
         input_images, input_texts = U.process_inputs_eval(batch, processor)
         with torch.no_grad():
             if equiv is None and not args.official_forward:
-                # first (= shortest) batch: prove light_forward == official forward before relying on it
                 equiv = {"text": equivalence_check(embedder, input_texts),
                          "image": equivalence_check(embedder, input_images)}
                 print(f"[fullrank] equivalence check light vs official forward: {equiv}")
@@ -435,7 +386,7 @@ def main():
         import peft
         import transformers
         record["versions"].update({"transformers": transformers.__version__, "peft": peft.__version__})
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
     print(json.dumps({"main": record["main"], "dropout": dropout, "sampled100": sampled}, indent=2))

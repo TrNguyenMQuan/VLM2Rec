@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""Runtime probes that confirm (or refute) the static review of the official code.
-
-Each probe prints a line  [PROBE <id>] <status> <message>  and is stored in the JSON output.
-status: OK (as expected), DIFF (behaviour differs from the paper — expected finding), WARN (problem), INFO.
-
-Probes:
-  P1 versions & requirements      P2 prompts (train vs item-table)     P3 image tokens / last token / padding
-  P4 WPCL beta/tau registration   P5 CRTR temperature semantics        P6 WPCL code vs paper formula
-  P7 Stage-1 eval protocol        P8 Stage-2 defaults (emb_fusion etc.)
-
-Needs: processed data for --data_name (from prep_amazon.py) for P2/P3; a GPU is not required
-(P4 behaves differently on CPU vs CUDA — run it on the same device you train on).
-"""
 
 import argparse
 import ast
@@ -35,12 +22,12 @@ def p1_versions(off):
         try:
             m = importlib.import_module(mod)
             vers[mod] = getattr(m, "__version__", "?")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             vers[mod] = f"MISSING ({e.__class__.__name__})"
     try:
         from importlib.metadata import version
         vers["qwen_vl_utils"] = version("qwen-vl-utils")
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     report("P1a", "INFO", f"versions: {vers}", versions=vers)
     try:
@@ -49,7 +36,7 @@ def p1_versions(off):
         report("P1b", "OK" if ok else "WARN",
                "process_vision_info supports image_patch_size" if ok
                else "qwen-vl-utils too old: official utils.py passes image_patch_size=14 -> install qwen-vl-utils==0.0.14")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         report("P1b", "WARN", f"cannot import qwen_vl_utils: {e}")
     req = open(os.path.join(off, "requirements.txt"), encoding="utf-8").read()
     missing = [p for p in ("accelerate",) if p not in req]
@@ -104,7 +91,7 @@ def p2_p3_prompts(off, data_path, data_name, model_name, image_prompt):
         from transformers import AutoProcessor
 
         processor = AutoProcessor.from_pretrained(model_name, trust_remote_code=True)
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         report("P3", "WARN", f"cannot load processor ({e}); skip token probes")
         return
     img_dir = os.path.join(data_path, f"{data_name}_image_pool")
@@ -170,7 +157,7 @@ def p4_p6_losses(off):
     code_loss = w(fs, ft, (ts, tt, vs, vt)).item()
 
     def wpcl_paper(tau=0.05):
-        sim = lambda a, b: F.normalize(a, dim=-1) @ F.normalize(b, dim=-1).T  # noqa: E731
+        sim = lambda a, b: F.normalize(a, dim=-1) @ F.normalize(b, dim=-1).T
         eye = torch.eye(B, dtype=torch.bool, device=dev)
         margins = []
         for a, b in ((ts, tt), (vs, vt)):
@@ -245,7 +232,7 @@ def main():
                   (p4_p6_losses, (off,)), (p7_eval, (off,)), (p8_stage2, (off,))):
         try:
             fn(*a)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             report(fn.__name__, "WARN", f"probe crashed: {e.__class__.__name__}: {e}")
     if out:
         os.makedirs(os.path.dirname(out), exist_ok=True)

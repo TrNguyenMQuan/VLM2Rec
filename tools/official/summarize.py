@@ -1,13 +1,4 @@
 #!/usr/bin/env python3
-"""Summarize audit results of the official code into a Markdown report (paper vs official run).
-
-Reads from --audit_dir:
-  prep_report_<DS>.json       (prep_amazon.py, official tail10 data)
-  prep_report_<DS>_full.json  (prep_amazon.py --max_seq_len 0, untruncated data; optional)
-  probes_<DS>.json            (audit_probes.py)
-  fullrank_<DS>_*.json        (fullrank_eval.py)
-  stage2_<DS>.json            (run_stage2.py)
-"""
 
 import argparse
 import glob
@@ -16,7 +7,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from paper_targets import DATA_STATS, DROPOUT_N20, METRICS, TARGETS  # noqa: E402
+from paper_targets import DATA_STATS, DROPOUT_N20, METRICS, TARGETS
 
 
 def pct(ours, paper):
@@ -109,7 +100,6 @@ def main():
           + " | N@20 vs SASRec-ID: ours / paper |",
           "|---|---|---|---|---|" + "---|" * len(METRICS) + "---|"]
     st2 = load(os.path.join(d, f"stage2_{ds}.json")) or []
-    # SASRec ID-only reference per data version (relative comparison is meaningful even when levels differ)
     ref = {}
     for r in st2:
         if r.get("mode") == "id_only" and r.get("paper_key") == "sasrec":
