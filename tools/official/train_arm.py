@@ -8,6 +8,23 @@ import sys
 import time
 
 ARMS = ("vlm2rec", "sft")
+STAGES = ("all", "train", "embed")
+
+
+def light_embed_forward(self, inputs):
+    import torch
+
+    entry_device = next(self.model.parameters()).device
+    inputs = {k: v.to(entry_device) for k, v in inputs.items() if k != "labels"}
+    outputs = self.model(**inputs, output_hidden_states=True, logits_to_keep=1)
+    last_hidden = self._get_last_hidden(outputs)
+    attn = inputs.get("attention_mask", None)
+    if attn is None:
+        last_idx = torch.full((last_hidden.size(0),), last_hidden.size(1) - 1, dtype=torch.long,
+                              device=last_hidden.device)
+    else:
+        last_idx = attn.sum(dim=1) - 1
+    return self._pooling(last_hidden, last_idx)
 
 
 def sft_forward(self, fused_seq_repr, fused_target_repr, item_repr):
@@ -25,12 +42,17 @@ def sft_forward(self, fused_seq_repr, fused_target_repr, item_repr):
     return self.ce(logits, labels)
 
 
-def sample_record(arm, args, users):
+def sample_record(arm, args, users, light_forward=False):
+    import torch
+
     uids = [u for u, _ in users]
     return {
         "arm": arm,
         "seed": args.seed,
         "data_sample_K": args.data_sample_K,
+        "light_forward": light_forward,
+        "gpu_id": args.gpu_id,
+        "cuda_device_count": torch.cuda.device_count() if torch.cuda.is_available() else 0,
         "n_users": len(uids),
         "sha256_sorted_uids": hashlib.sha256("\n".join(sorted(uids)).encode()).hexdigest(),
         "sha256_sampled_order": hashlib.sha256("\n".join(uids).encode()).hexdigest(),
@@ -46,6 +68,11 @@ def main():
                     help="vlm2rec = official WPCL + CRTR; sft = same NT-Xent with penalty weight w = 1 (D-12)")
     ap.add_argument("--official_dir", required=True, help="working copy of third_party/vlm2rec_anon")
     ap.add_argument("--sample_log", required=True, help="JSON written with the hash of the sampled training users")
+    ap.add_argument("--stage", default="all", choices=STAGES,
+                    help="all = official run_pipeline (train, then item table in the same process); "
+                         "train = Trainer only; embed = item table only, from the saved adapter")
+    ap.add_argument("--light_forward", action="store_true",
+                    help="encode with logits_to_keep=1 and without labels (same hidden states, less memory)")
     known, rest = ap.parse_known_args()
 
     off = os.path.abspath(known.official_dir)
@@ -57,6 +84,7 @@ def main():
     import dataset
     import loss
     import main as official_main
+    import models
 
     sys.argv = ["main.py"] + rest
     args = official_main.parse_args()
@@ -70,7 +98,7 @@ def main():
     def logged_init(self, a, mode="train", *pargs, **kwargs):
         original_init(self, a, mode, *pargs, **kwargs)
         if mode == "train":
-            rec = sample_record(known.arm, a, self.user_histories)
+            rec = sample_record(known.arm, a, self.user_histories, known.light_forward)
             with open(sample_log, "w", encoding="utf-8") as f:
                 json.dump(rec, f, indent=1)
             print(f"[train_arm] {rec['n_users']} training users, sha256 {rec['sha256_sorted_uids']} -> {sample_log}")
@@ -81,14 +109,26 @@ def main():
         print("[train_arm] arm sft: WPCL penalty disabled (w = 1), no CRTR")
     else:
         print("[train_arm] arm vlm2rec: official WPCL + CRTR")
+    if known.light_forward:
+        models.VLEmbedder.forward = light_embed_forward
+        print("[train_arm] light forward: logits_to_keep=1, labels dropped (hidden states unchanged)")
 
     print("\n" + "=" * 60)
+    print(f"{'stage':<20}: {known.stage}")
     for k, v in vars(args).items():
         print(f"{k:<20}: {v}")
     print("=" * 60 + "\n")
     t0 = time.time()
-    official_main.run_pipeline(args)
-    print(f"[train_arm] finished in {time.time() - t0:.0f} s")
+    if known.stage == "all":
+        official_main.run_pipeline(args)
+    elif known.stage == "train":
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.gpu_id
+        os.environ["TOKENIZERS_PARALLELISM"] = "false"
+        official_main.Trainer(args).train()
+    else:
+        args.phase = "embed"
+        official_main.eval_main(args)
+    print(f"[train_arm] stage {known.stage} finished in {time.time() - t0:.0f} s")
 
 
 if __name__ == "__main__":
