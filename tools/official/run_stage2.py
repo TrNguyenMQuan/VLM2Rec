@@ -12,6 +12,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import codever
+
 MODES = ("id_only", "concat", "modality_only", "add")
 SHOW = ("H@10", "H@20", "N@10", "N@20")
 DEFAULT_DATA_DIR = "../datasets/processed/"
@@ -48,6 +51,43 @@ def link_embeddings(emb_dir, dst):
     return len(src_files)
 
 
+def table_prompt_versions(emb_dir):
+    import torch
+
+    return [torch.load(f, map_location="cpu", weights_only=True).get("prompt_version")
+            for f in sorted(glob.glob(os.path.join(emb_dir, "item_emb_*.pt")))]
+
+
+def run_dropout(cf, p, log_path, emb_dir, out_json, test_metrics):
+    ckpt = log_path[:-4] + ".pt"
+    if not os.path.exists(ckpt):
+        print(f"[stage2] dropout test skipped: checkpoint {ckpt} not found", flush=True)
+        return None
+    q = dict(p, output_dir="./output_dropout/", checkpoint_path=ckpt)
+    cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "plug_dropout_eval.py")]
+    for k, v in q.items():
+        cmd += [f"--{k}", str(v)]
+    cmd += ["--dropout_emb_dir", emb_dir, "--dropout_out", out_json]
+    subprocess.run(cmd, cwd=cf, check=True)
+    with open(out_json, encoding="utf-8") as f:
+        res = json.load(f)
+    res["fusion_matches_test"] = all(abs(res["FUSION"][k] - test_metrics[k]) <= 1e-4 for k in ("H@20", "N@20"))
+    if not res["fusion_matches_test"]:
+        print(f"[stage2] WARNING dropout FUSION {res['FUSION']} != test {test_metrics}", flush=True)
+    return {k: res[k] for k in ("TEXT", "VISION", "FUSION", "gap_pct", "fusion_matches_test")}
+
+
+def dropout_summary(per_seed):
+    rows = [r["dropout"] for r in per_seed if r.get("dropout")]
+    if not rows:
+        return None
+    mean = {m: statistics.mean(r[m]["N@20"] for r in rows) for m in ("TEXT", "VISION", "FUSION")}
+    mean["gap_pct"] = round((mean["TEXT"] - mean["VISION"]) / mean["VISION"] * 100, 2) if mean["VISION"] else None
+    mean["n_seeds"] = len(rows)
+    mean["all_fusion_match"] = all(r["fusion_matches_test"] for r in rows)
+    return mean
+
+
 def parse_test_metrics(log_path):
     text = open(log_path, encoding="utf-8").read()
     idx = text.rfind("Test Score")
@@ -68,6 +108,7 @@ def parse_test_metrics(log_path):
 def signature(rec):
     return {
         "mode": rec.get("mode"), "emb_name": rec.get("emb_name"), "emb_dir": rec.get("emb_dir"),
+        "code_version": rec.get("code_version", codever.LEGACY),
         "n_emb_files": rec.get("n_emb_files"), "data_name": rec.get("data_name"),
         "data_dir": rec.get("data_dir", DEFAULT_DATA_DIR), "model_name": rec.get("model_name", "sasrec"),
         "overrides": list(rec.get("overrides") or []), "params": rec.get("params"),
@@ -90,6 +131,10 @@ def format_summary(record):
         lines.append(f"  seed {r['seed']}: {cells}  (epochs {r.get('epochs_run')}{', reused' if r.get('reused') else ''})")
     cells = "  ".join(f"{k} {record['mean'][k]:.4f}±{record['std'][k]:.4f}" for k in SHOW)
     lines.append(f"  mean±std: {cells}")
+    dp = record.get("dropout")
+    if dp:
+        lines.append(f"  plug dropout N@20 (mean of {dp['n_seeds']} seeds): TEXT {dp['TEXT']:.4f}  VISION {dp['VISION']:.4f}  "
+                     f"FUSION {dp['FUSION']:.4f}  gap {dp['gap_pct']}%  FUSION==test: {dp['all_fusion_match']}")
     return "\n".join(lines)
 
 
@@ -143,9 +188,15 @@ def main():
                     help=f"processed data folder for the official loader (default {DEFAULT_DATA_DIR}, relative to cf_baselines/)")
     ap.add_argument("--data_mode", default="tail10", help="tag stored in the JSON, e.g. tail10 | full")
     ap.add_argument("--rerun", action="store_true", help="run every seed again even if --out_json already has it")
+    ap.add_argument("--dropout_test", action="store_true",
+                    help="after each seed, evaluate the checkpoint with text-only / vision-only / fused history tables "
+                         "(modality_only only); FUSION must equal the test metrics")
+    ap.add_argument("--allow_other_tables", action="store_true",
+                    help="accept item tables whose prompt_version does not match the code version (smoke tests only)")
     args = ap.parse_args()
 
     off = os.path.abspath(args.official_dir)
+    version = codever.code_version(off)
     cf = os.path.join(off, "cf_baselines")
     base = read_official_defaults(os.path.join(cf, "run_backbone.py"))
     data_dir = args.data_dir or DEFAULT_DATA_DIR
@@ -163,11 +214,20 @@ def main():
     if args.mode != "id_only":
         if not args.emb_dir:
             ap.error("--emb_dir is required unless --mode id_only")
+        try:
+            codever.check_table_versions(table_prompt_versions(args.emb_dir), version, args.emb_dir)
+        except RuntimeError:
+            if not args.allow_other_tables:
+                raise
+            print("[stage2] WARNING table/code version mismatch accepted (--allow_other_tables)", flush=True)
         n_emb_files = link_embeddings(args.emb_dir, os.path.join(off, "datasets", "item_emb", args.data_name, emb_name))
 
     label = args.label or f"{args.model_name}_{args.mode}_{emb_name}"
+    if args.dropout_test and args.mode != "modality_only":
+        ap.error("--dropout_test needs --mode modality_only")
     record = {
-        "label": label, "paper_key": args.paper_key, "data_name": args.data_name, "data_mode": args.data_mode,
+        "label": label, "paper_key": args.paper_key, "code_version": version,
+        "data_name": args.data_name, "data_mode": args.data_mode,
         "data_dir": data_dir, "mode": args.mode, "model_name": args.model_name,
         "emb_name": emb_name, "emb_dir": args.emb_dir, "n_emb_files": n_emb_files,
         "params": {k: str(v) for k, v in base.items()}, "overrides": args.set,
@@ -177,7 +237,14 @@ def main():
     for seed in args.seeds:
         if seed in done:
             print(f"[stage2] {label} seed={seed}: already in {args.out_json} -> reused", flush=True)
-            per_seed.append(done[seed])
+            r = done[seed]
+            if args.dropout_test and not r.get("dropout") and r.get("log", "").endswith(".log"):
+                p_seed = dict(r.get("run_params") or {})
+                if p_seed:
+                    r["dropout"] = run_dropout(cf, p_seed, r["log"], args.emb_dir,
+                                               os.path.join(os.path.dirname(os.path.abspath(args.out_json)),
+                                                            f"plug_dropout_{label}_s{seed}.json"), r["metrics"])
+            per_seed.append(r)
             continue
         p = dict(base)
         p.update({
@@ -206,17 +273,22 @@ def main():
             raise RuntimeError(f"no new log in {folder}")
         log_path = max(logs, key=os.path.getmtime)
         metrics, n_epochs = parse_test_metrics(log_path)
-        per_seed.append({"seed": seed, "metrics": metrics, "epochs_run": n_epochs, "log": log_path,
-                         "seconds": round(time.time() - t0, 1)})
+        entry = {"seed": seed, "metrics": metrics, "epochs_run": n_epochs, "log": log_path,
+                 "seconds": round(time.time() - t0, 1), "run_params": {k: str(v) for k, v in p.items()}}
         print(f"[stage2] {label} seed={seed} -> {metrics}", flush=True)
+        if args.dropout_test:
+            dj = os.path.join(os.path.dirname(os.path.abspath(args.out_json or log_path)), f"plug_dropout_{label}_s{seed}.json")
+            entry["dropout"] = run_dropout(cf, p, log_path, args.emb_dir, dj, metrics)
+        per_seed.append(entry)
         if args.out_json:
             mean, std = aggregate(per_seed)
             save_record(args.out_json, dict(record, seeds=[r["seed"] for r in per_seed], per_seed=per_seed,
-                                            mean=mean, std=std, time=time.strftime("%Y-%m-%d %H:%M:%S")))
+                                            mean=mean, std=std, dropout=dropout_summary(per_seed),
+                                            time=time.strftime("%Y-%m-%d %H:%M:%S")))
 
     mean, std = aggregate(per_seed)
     record.update(seeds=[r["seed"] for r in per_seed], per_seed=per_seed, mean=mean, std=std,
-                  time=time.strftime("%Y-%m-%d %H:%M:%S"))
+                  dropout=dropout_summary(per_seed), time=time.strftime("%Y-%m-%d %H:%M:%S"))
     if args.out_json:
         save_record(args.out_json, record)
     print(format_summary(record))

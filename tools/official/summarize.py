@@ -72,26 +72,30 @@ def main():
     else:
         L += ["(no probes)", ""]
 
-    L += ["## 3. VLM2Rec setting (Stage 1, full ranking, FUSION|masked|dot)", "",
-          "| Run (tag) | paper_key | users | " + " | ".join(f"{m} ours / paper (Δ)" for m in METRICS) + " | sampled-100 N@20 |",
-          "|---|---|---|" + "---|" * len(METRICS) + "---|"]
+    L += ["## 3. VLM2Rec setting (Stage 1, full ranking; main metric per run in column 'main')", "",
+          "| Run (tag) | code | main | paper_key | users | " + " | ".join(f"{m} ours / paper (Δ)" for m in METRICS)
+          + " | sampled-100 N@20 |",
+          "|---|---|---|---|---|" + "---|" * len(METRICS) + "---|"]
     drop_rows = []
     for f in sorted(glob.glob(os.path.join(d, f"fullrank_{ds}_*.json"))):
         r = load(f)
         tgt = TARGETS.get(r.get("paper_key"), {}).get(ds, {})
         cells = [f"{fmt(r['main'][m])} / {fmt(tgt.get(m))} ({pct(r['main'][m], tgt.get(m))})" for m in METRICS]
-        L.append(f"| {r['tag']} | {r.get('paper_key')} | {r['n_users']}/{r['n_users_all']} | " + " | ".join(cells)
+        L.append(f"| {r['tag']} | {r.get('code_version', 'anon-2611')} | {r.get('main_key', 'FUSION|masked|dot')} | "
+                 f"{r.get('paper_key')} | {r['n_users']}/{r['n_users_all']} | " + " | ".join(cells)
                  + f" | {fmt(r['sampled100_FUSION_dot']['N@20'])} |")
-        dp = r["dropout_N@20_masked_dot"]
+        dp = r.get("dropout_N@20_main") or dict(r["dropout_N@20_masked_dot"], similarity="dot")
         pd_ = DROPOUT_N20.get(ds, {}).get(r.get("paper_key"), {})
-        drop_rows.append(f"| {r['tag']} | {fmt(dp['TEXT'])} / {fmt(pd_.get('TEXT'), 3)} | {fmt(dp['VISION'])} / "
-                         f"{fmt(pd_.get('VISION'), 3)} | {fmt(dp['FUSION'])} / {fmt(pd_.get('FUSION'), 4)} | {dp['gap_pct']}% |")
+        vr = r.get("vision_H@20_over_random")
+        drop_rows.append(f"| {r['tag']} | {dp['similarity']} | {fmt(dp['TEXT'])} / {fmt(pd_.get('TEXT'), 3)} | {fmt(dp['VISION'])} / "
+                         f"{fmt(pd_.get('VISION'), 3)} | {fmt(dp['FUSION'])} / {fmt(pd_.get('FUSION'), 4)} | {dp['gap_pct']}% | "
+                         f"{vr if vr is not None else '—'} |")
         unm = r["all"]["FUSION|unmasked|dot"]["N@20"]
         cos = r["all"]["FUSION|masked|cosine"]["N@20"]
         drop_rows_extra = f"<!-- {r['tag']}: N@20 unmasked={unm:.4f}, cosine={cos:.4f} -->"
         drop_rows.append(drop_rows_extra)
-    L += ["", "### Dropout test (N@20, masked, dot): ours / paper (Fig. 1, approx.)", "",
-          "| Run | TEXT | VISION | FUSION | Gap (T−V)/V |", "|---|---|---|---|---|"]
+    L += ["", "### Dropout test, direct (N@20, masked): ours / paper (Fig. 1, approx.)", "",
+          "| Run | sim | TEXT | VISION | FUSION | Gap (T−V)/V | VISION H@20 ÷ random |", "|---|---|---|---|---|---|---|"]
     L += [r for r in drop_rows if not r.startswith("<!--")]
     L += [""] + [r for r in drop_rows if r.startswith("<!--")] + [""]
 
@@ -103,7 +107,7 @@ def main():
     ref = {}
     for r in st2:
         if r.get("mode") == "id_only" and r.get("paper_key") == "sasrec":
-            ref.setdefault(r.get("data_mode", "tail10"), r["mean"]["N@20"])
+            ref.setdefault((r.get("data_mode", "tail10"), r.get("code_version", "anon-2611")), r["mean"]["N@20"])
     paper_ref = TARGETS["sasrec"].get(ds, {}).get("N@20")
     for r in st2:
         dm = r.get("data_mode", "tail10")
@@ -116,13 +120,23 @@ def main():
             cells.append(f"{ours} / {fmt(tgt.get(m))} ({pct(r['mean'][m], tgt.get(m))})")
         rel = "—"
         if r.get("mode") != "id_only":
-            rel = f"{pct(r['mean']['N@20'], ref.get(dm))} / {pct(tgt.get('N@20'), paper_ref)}"
+            rel = f"{pct(r['mean']['N@20'], ref.get((dm, r.get('code_version', 'anon-2611'))))} / {pct(tgt.get('N@20'), paper_ref)}"
         L.append(f"| {r['label']} | {dm} | {r['mode']} | {len(r['per_seed'])} | {ep} | " + " | ".join(cells)
                  + f" | {rel} |")
     note = ("Paper keys: sasrec = ID-only SASRec row; *_plug = VLM2Rec_plug setting rows of the main table. "
             "Last column: N@20 relative to the SASRec ID-only run on the same data version (ours) and to the "
             "paper's SASRec row (paper).")
     L += ["", note, ""]
+    drop = [r for r in st2 if r.get("dropout")]
+    if drop:
+        L += ["### Plug dropout test (history items text-only / vision-only / fused, target fused), N@20 mean over SASRec seeds", "",
+              "| Label | code | seeds | TEXT | VISION | FUSION | Gap (T−V)/V | FUSION = test |", "|---|---|---|---|---|---|---|---|"]
+        for r in drop:
+            dp = r["dropout"]
+            L.append(f"| {r['label']} | {r.get('code_version')} | {dp['n_seeds']} | {dp['TEXT']:.4f} | {dp['VISION']:.4f} | "
+                     f"{dp['FUSION']:.4f} | {dp['gap_pct']}% | {dp['all_fusion_match']} |")
+        L += ["", ("Paper (Beauty, plug, Tab. gradient_balancing): VLM_SFT 0.0650 / 0.0587 / 0.0622 (gap 10.7%); "
+                   "WPCL only 0.0667 / 0.0638 / 0.0673 (4.5%)."), ""]
 
     text = "\n".join(L)
     print(text)

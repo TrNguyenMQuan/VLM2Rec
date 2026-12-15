@@ -32,3 +32,5 @@ runs/**/*.npy
 server
 
 docs/
+
+results/

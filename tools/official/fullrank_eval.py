@@ -12,6 +12,9 @@ import sys
 import time
 from types import SimpleNamespace
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import codever
+
 KS = (5, 10, 20)
 
 
@@ -174,6 +177,7 @@ def load_item_table(item_emb_dir):
     expected = torch.arange(1, sids.numel() + 1)
     if not torch.equal(sids, expected):
         raise RuntimeError("item table rows are not sids 1..N in order")
+    tab["prompt_versions"] = [p.get("prompt_version") for p in parts]
     return tab, len(files)
 
 
@@ -189,8 +193,10 @@ def main():
     ap.add_argument("--item_emb_dir", default=None, help="official item_emb_*.pt dir; omit to generate")
     ap.add_argument("--tag", default="vanilla", help="name for generated item embeddings / output")
     ap.add_argument("--paper_key", default="none", help="vanilla | sft | vlm2rec | none")
-    ap.add_argument("--image_prompt", default="Describe this item image sequence in one word., ",
-                    help="main.py/evaluate.py value (train.py alone uses no trailing space)")
+    ap.add_argument("--image_prompt", default=None,
+                    help="default: the args.image_prompt string of the working copy's main.py")
+    ap.add_argument("--main_sim", default="auto", choices=("auto", "dot", "cosine"),
+                    help="similarity of the main metric: auto = cosine for paper-v1 (D-06), dot for anon-2611")
     ap.add_argument("--batch_size", type=int, default=16, help="users per forward pass (T4: 8)")
     ap.add_argument("--item_batch_size", type=int, default=8, help="official generate_item_embeddings batch")
     ap.add_argument("--max_users", type=int, default=0, help="0 = all test users")
@@ -227,6 +233,11 @@ def main():
     item_emb_dir = os.path.abspath(args.item_emb_dir) if args.item_emb_dir else None
     adapter_path = os.path.abspath(args.adapter_path) if args.adapter_path else None
     mirror_to = os.path.abspath(args.mirror_results_to) if args.mirror_results_to else None
+    version = codever.code_version(off)
+    if args.image_prompt is None:
+        args.image_prompt = codever.official_image_prompt(off)
+    main_sim = args.main_sim if args.main_sim != "auto" else ("cosine" if version == codever.PAPER_V1 else "dot")
+    print(f"[fullrank] code {version} | image prompt {args.image_prompt!r} | main similarity {main_sim}")
     os.chdir(off)
     sys.path.insert(0, off)
     import utils as U
@@ -286,6 +297,9 @@ def main():
             shutil.copytree("./results", mirror_to, dirs_exist_ok=True)
             print(f"[fullrank] item table copied to {mirror_to}")
     table, n_files = load_item_table(item_emb_dir)
+    prompt_version = codever.check_table_versions(table["prompt_versions"], version, item_emb_dir)
+    table_sha = hashlib.sha256(table["fused_embeddings"].contiguous().numpy().tobytes()).hexdigest()
+    data_sha = hashlib.sha256(open(os.path.join(data_path, f"{args.data_name}.txt"), "rb").read()).hexdigest()
     n_items = table["fused_embeddings"].size(0)
     print(f"[fullrank] items={n_items} from {item_emb_dir} ({n_files} files); test users={len(users)}/{n_all}")
     if n_items != len(meta):
@@ -366,14 +380,20 @@ def main():
     def gap(r_t, r_v):
         return round((r_t - r_v) / r_v * 100, 2) if r_v else None
 
-    main_key = "FUSION|masked|dot"
+    main_key = f"FUSION|masked|{main_sim}"
     dropout = {m: results[f"{m}|masked|dot"]["N@20"] for m in ("TEXT", "VISION", "FUSION")}
     dropout["gap_pct"] = gap(dropout["TEXT"], dropout["VISION"])
+    dropout_main = {m: results[f"{m}|masked|{main_sim}"]["N@20"] for m in ("TEXT", "VISION", "FUSION")}
+    dropout_main["gap_pct"] = gap(dropout_main["TEXT"], dropout_main["VISION"])
+    dropout_main["similarity"] = main_sim
+    vision_over_random = results[f"VISION|masked|{main_sim}"]["H@20"] / (20 / n_items)
     record = {
         "tag": args.tag, "paper_key": args.paper_key, "data_name": args.data_name,
         "adapter_path": adapter_path, "item_emb_dir": item_emb_dir, "model_name": args.model_name,
         "image_prompt": args.image_prompt, "n_users": len(users), "n_users_all": n_all, "n_items": n_items,
+        "code_version": version, "prompt_version": prompt_version, "table_sha256": table_sha, "data_sha256": data_sha,
         "main_key": main_key, "main": results[main_key], "dropout_N@20_masked_dot": dropout,
+        "dropout_N@20_main": dropout_main, "vision_H@20_over_random": round(vision_over_random, 2),
         "sampled100_FUSION_dot": sampled, "all": results, "geometry": geo,
         "encode_seconds": round(enc_sec, 1), "seconds": round(time.time() - t0, 1),
         "batch_size": args.batch_size, "resumed_from_batch": start_b,

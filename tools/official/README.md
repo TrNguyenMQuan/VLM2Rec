@@ -84,6 +84,21 @@ It imports the working copy's `dataset`, `loss` and `main`, then calls `main.run
   `--aux_loss none`; `--arm vlm2rec` requires `--aux_loss crtr`.
 - Item tables are written to `results/vlm_item_emb/<DS>/wpcl_<DS>_._<id_time>/epoch_<E>/`, a path without the seed:
   use an `--id_time` that contains arm, K_u and seed (the notebook uses `<arm>_K<K>_s<seed>`).
+- `--stage {all,train,embed}` (default `all` = official `run_pipeline`): `train` runs only `Trainer.train()`;
+  `embed` runs only `evaluate.main` with `--phase embed` from the saved epoch-`E` adapter, in a fresh process. The
+  official pipeline loads a second copy of the 3B model for the item table while the training process still holds
+  the first one; on a 15 GB T4 the notebook therefore runs `train` and `embed` as two processes, and skips `train`
+  when the adapter already exists.
+- `--light_forward` replaces `models.VLEmbedder.forward` with the same pooling but `logits_to_keep=1` and without
+  `labels` (the official forward computes full-vocabulary logits and an LM loss that never enters WPCL/CRTR). Hidden
+  states, loss and gradients are unchanged; only memory drops. Recorded as `light_forward` in `--sample_log`.
+- Set `CUDA_VISIBLE_DEVICES` in the shell for every GPU stage. The official code sets it from `--gpu_id` too late
+  to take effect, so on a 2-GPU host `device_map="auto"` splits the model across both T4s. Training works split
+  (accelerate hooks move activations), but `evaluate.main` then calls `embedder.to(device)` on the split model and
+  the first forward fails in `rotary_emb` with `Expected all tensors to be on the same device ... cuda:1 ...
+  cuda:0` (Kaggle 2026-12-11, vlm2rec and sft seed 42, after 265.6 / 260.3 min). The notebook trains with
+  `CUDA_VISIBLE_DEVICES=<TRAIN_GPUS>` (default `0,1`: with this layout both arms finished 3 epochs, about 87 min per epoch, and saved `epoch_3` before the crash) and runs `embed` on one GPU.
+  The sample log records `gpu_id` and the device count the training process saw.
 
 ## audit_probes.py
 
@@ -96,3 +111,37 @@ P4 behaves differently on CPU and CUDA: run it on the training device.
 
 Reads `prep_report_<DS>[_full].json`, `probes_<DS>.json`, `fullrank_<DS>_*.json`, `stage2_<DS>.json` from
 `--audit_dir` and writes a Markdown report with ours / paper / Δ, the dropout test, and N@20 relative to SASRec ID-only.
+
+## table_probe.py
+Model-free checks of downloaded item tables (`item_emb_*.pt`), run on the Mac (CPU, a few minutes for 4 Beauty tables):
+- `--compare A:B`: bitwise equality and max abs difference of text / image / fused embeddings (e.g. the same Vanilla table produced on two machines).
+- per-modality geometry over random item pairs: mean cosine, uniformity, effective rank of the centred table, mean norm.
+- next-item kNN per modality (query = last history item or mean of history, full ranking over all items, history masked), plus the image probe after subtracting the mean image vector.
+- `--ref NAME`: mean row-wise cosine of every other table to `NAME` (how far training moved each modality).
+First use: Kaggle run 5 tables, `docs/official_code/results/kaggle_runs/2026-12-14_run5_commitA_s42/table_probe.json`.
+
+## paper-v1 track (notebook 03, since 2026-12-15)
+The authors updated the anonymous release to match the paper (`prompt_version: "paper-v1"`); the copy is
+`third_party/vlm2rec_anon_v2/`. Notebook `notebooks/official/03_paperv1_beauty_gpu.ipynb` runs only that copy, with
+its own paths (`VLM2Rec_pv1/`, run ids `{arm}_pv1_K{K}_s{seed}`) and no restore from notebook-02 outputs.
+- `codever.py`: `code_version(dir)` → `paper-v1` | `anon-2611`; `official_image_prompt(dir)` reads `args.image_prompt`
+  from the working copy's `main.py`; `check_table_versions` refuses item tables made by the other code version.
+- `train_arm.py`: detects the version. For `paper-v1`, `--arm sft` = CE(cos(fused_seq, fused_target)/temp_cf) over the
+  in-batch targets (paper Eq. 2 = official WPCL with penalty 1), no CRTR. `--selftest --official_dir <copy>` checks
+  the patch against the copy's `loss.py` (both versions).
+- `fullrank_eval.py`: image prompt from the copy; main key `FUSION|masked|cosine` for `paper-v1` (`--main_sim`);
+  records `code_version`, `prompt_version`, `table_sha256`, `data_sha256`, `dropout_N@20_main`,
+  `vision_H@20_over_random`.
+- `run_stage2.py`: Stage-2 defaults come from the copy's `run_backbone.py` (`paper-v1`: max_len 10, `modality_only`;
+  the trainer masks history with −inf); refuses tables of the other version unless `--allow_other_tables`;
+  `--dropout_test` runs `plug_dropout_eval.py` after each seed.
+- `plug_dropout_eval.py`: the paper's plug dropout test. Reloads the SASRec checkpoint and evaluates the test split
+  with history items embedded from the text-only / vision-only / fused table (candidates always fused). FUSION must
+  equal the run's own test metrics (`fusion_matches_test`).
+- `make_smoke_data.py`: tiny `BeautySmoke` (first 48 users with ≥ 5 items, 308 items) for the notebook's smoke run.
+- `gate_p0.py`: merges audit folders of several accounts and applies D-25 (pv1): BLOCKED / INCOMPLETE / STOP /
+  PASS / PASS-PERFORMANCE / UNDECIDED.
+- Checked on the Mac (2026-12-15): both selftests; Stage 2 + dropout test on `BeautySmoke` with the pv1 copy
+  (CPU, FUSION = test); notebook-03 restore cell against a fake `/kaggle/input` (old `VLM2Rec_work` ignored);
+  sanity script on the real Beauty data; restore with Kaggle-extracted data (no tar.gz). Not checked on the Mac: anything that loads Qwen (covered by the smoke run).
+- The notebook file itself is the source of truth (it was generated once; edit the `.ipynb`).

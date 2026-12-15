@@ -87,6 +87,7 @@ Dựa trên thời gian trong paper (RTX 3090: Toys ~75 phút/epoch, Beauty ~93 
 - MVP (chỉ ML-1M + Beauty, SFT + VLM2Rec) ≈ 12 h trên 3090 / ~5 h trên A100 → vừa với Colab Pro nếu có checkpoint/resume.
 - Encode chuỗi user để đánh giá + bảng item: thêm khoảng 10–30 phút mỗi dataset mỗi model.
 - Giá thuê GPU và số compute unit của Colab thay đổi theo thời điểm; cần kiểm tra lại trước khi chọn.
+- **Đo thật trên Kaggle T4 (code snapshot 25/11, Beauty, K_u=1024, batch 8, 2026-12-11/14):** train 86–89 phút/epoch (khoảng 41 giây/bước, model chia 2 T4, bf16 giả lập) → 3 epoch khoảng 4,4 giờ/nhánh; bảng item 9,311 item 56–57 phút (1 T4); direct 2000 user 44 phút; SASRec plug 15–20 phút/seed (`modality_only`), 6–8 phút/seed (`concat`). Một nhánh trọn gói (train + bảng + direct + plug 1 seed) khoảng 6,5 giờ, vừa 1 phiên 12 giờ; full Beauty (khoảng 19 lần số user) không vừa nếu không resume theo bước.
 
 ### 3.3 Phần mềm (khóa phiên bản theo code tác giả)
 - Python 3.11 (qua `uv`), `torch==2.7.0`, `transformers==4.55.0`, `peft==0.17.0`, `qwen-vl-utils` (bản có tham số `image_patch_size`), `numpy`, `pandas`, `scipy`, `Pillow`, `requests`, `tqdm`, `pyyaml`, `pytest`, `ruff`.
@@ -136,8 +137,10 @@ VLM2Rec/
 Mỗi phase có **Gate** (tiêu chí qua). Chưa qua gate thì không sang phase sau, trừ khi đã ghi rõ lý do trong `docs/DECISIONS.md`.
 
 ### Phase 0.5 — Chạy thử & đánh giá code chính thức (Kaggle từ 2026-12-11, trước đó Colab; nhánh `explore/official-code`)
-- [ ] Notebook 01 (CPU): tiền xử lý chính thức cho Beauty + thống kê Checkpoint A.
-- [ ] Notebook 02 (GPU): probe runtime, SASRec ID, VLM_Vanilla (full ranking + plug), smoke VLM2Rec; tuỳ chọn train đầy đủ.
+- [x] Notebook 01 (CPU): tiền xử lý chính thức cho Beauty + thống kê Checkpoint A. (2026-12-11, D-23)
+- [x] Notebook 02 (GPU): probe runtime, SASRec ID, VLM_Vanilla (full ranking + plug), smoke VLM2Rec; tuỳ chọn train đầy đủ. (Kaggle lần 1–5; SFT/VLM2Rec K_u=1024 seed 42, code snapshot 25/11)
+- [x] Chọn code chuẩn: `paper-v1` (D-26, 2026-12-15); snapshot `third_party/vlm2rec_anon_v2/`, notebook 03, tool có selftest.
+- [ ] Cổng P0 (D-25 pv1) bằng notebook 03: V0 (Vanilla + SASRec-ID), T1/T2 (SFT/VLM2Rec seed 42), T3–T6 (seed 43/44); áp `gate_p0.py`.
 - [ ] Điền `docs/official_code/AUDIT.md`; cập nhật D-01 / D-08 / D-09 (và D-03/04/05 nếu đã train đầy đủ).
 
 Hướng dẫn: `docs/official_code/GUIDE_KAGGLE.md` (bản Colab cũ: `GUIDE_COLAB.md`). **Gate 0.5:** có `summary_Beauty.md` trong `docs/official_code/results/`, và AUDIT mục 5 đã được xác nhận bằng runtime.

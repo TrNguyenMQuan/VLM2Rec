@@ -1,7 +1,7 @@
 # CLAUDE.md — VLM2Rec reproduction
 
 ## Mission
-Re-implement arXiv:2603.17450v3 "VLM2Rec: Resolving Modality Collapse in Vision-Language Models for Sequential Recommendation" (Kim et al., WWW '27) and reproduce its reported numbers as closely as possible. Master plan: `PLAN.md` (Vietnamese).
+Re-implement arXiv:2603.17450v3 "VLM2Rec: Resolving Modality Collapse in Vision-Language Models for Sequential Recommendation" (Kim et al., 2026; venue unconfirmed: v4 drops the WWW '27 line) and reproduce its reported numbers as closely as possible. Master plan: `PLAN.md` (Vietnamese).
 
 ## Language
 - Talk to the user in **Vietnamese**. Code, identifiers, comments, docstrings, commit messages: English.
@@ -36,6 +36,7 @@ Re-implement arXiv:2603.17450v3 "VLM2Rec: Resolving Modality Collapse in Vision-
 - Commands (fill in as they are built):
   - tests: `uv run pytest -q`
   - lint: `uv run ruff check src tests`
+  - item-table probe (Mac, no GPU, a few minutes; no project venv yet): `uv run --no-project --with torch==2.7.0 --with numpy python -I tools/official/table_probe.py --data <DS>.txt --table NAME=<item_emb dir> [--ref NAME] [--compare A:B] --out <json>`
 
 ## Compute: Mac (light work) + Kaggle (GPU)
 Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
@@ -52,19 +53,21 @@ Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
 - `PLAN.md` — phases, gates, experiment matrix, debug ladder.
 - `docs/` — STATUS, SESSION_LOG, DECISIONS, RESULTS, PAPER_NOTES, REFERENCE_CODE_NOTES.
 - `src/vlm2rec/{utils,data,stage1,stage2,eval,analysis}` — implementation (to be built).
-- `tools/official/`, `notebooks/official/`, `docs/official_code/{GUIDE_COLAB,AUDIT}.md` — audit of the official release on Colab (branch `explore/official-code`); results land in `docs/official_code/results/`.
+- `tools/official/`, `notebooks/official/` (02 = frozen 2026-11-25 code, 03 = `paper-v1` baseline on Kaggle), `docs/official_code/{GUIDE_KAGGLE,AUDIT}.md` — runs of the official release (branch `explore/official-code`); results land in `docs/official_code/results/kaggle_runs/`.
 - `configs/`, `scripts/`, `tests/`, `notebooks/`, `docker/`.
 - `data/`, `artifacts/`, `runs/` — local outputs (mostly gitignored).
 
 ## Key facts (details and citations in docs/)
+- Reference code = the authors' updated release `paper-v1` in `third_party/vlm2rec_anon_v2/` (D-26 CLOSED 2026-12-15). The 2026-11-25 snapshot `third_party/vlm2rec_anon/` and notebook 02 are frozen history; never mix their numbers with pv1 numbers. pv1 runs: `notebooks/official/03_paperv1_beauty_gpu.ipynb`, run ids `{arm}_pv1_K{K}_s{seed}`, outputs under `VLM2Rec_pv1/`. Choices and tradeoffs: DECISIONS "Bộ lựa chọn pv1".
 - Embedding = L2-normalized last-token hidden state of the final layer of Qwen2.5-VL-3B-Instruct; title and image sequences are encoded with separate prompts; fused = e^T + e^V (no re-normalization).
-- Official code: images resized to 112×112 (16 visual tokens); image prompts go through the chat template (default system prompt, `add_generation_prompt=False`), title prompts do not; right padding.
-- Official preprocessing keeps only the last 10 items per user (then image check + re-5-core); the paper's stats table is pre-truncation. Decided empirically in Phase 2 (D-01).
-- Stage 1 training: one sample per user (history `seq[:-2]` → target `seq[-2]`), LoRA r16/α32/p0.2 on LM linears only, AdamW 1e-5, 3 epochs, batch 32 (paper) vs 8 (code).
-- WPCL/CRTR in code differ from the paper equations (pairwise margins in logit units, constant σ(0.8)/σ(0.5) coefficients, CRTR temperature applied after softmax). See REFERENCE_CODE_NOTES §5.
-- Paper's Stage-1 numbers are full ranking; the code's Stage-1 eval uses 100 sampled negatives → we implement full ranking.
-- Stage 2: SASRec 2L/2H, d=128, max_len 50, dropout 0.5, CE over all items, Adam 1e-3, bs 256, patience 10 on valid N@20, history masked (score 0). Paper = adapter only (`modality_only`); code default = `concat` with ID embeddings (D-09).
+- Prompts (pv1): text `Describe this item text sequence in one word, 0) {title}, 1) …` (no chat template); image prompt `Describe this item image sequence in one word,` + `0)` image `1)` image … through the chat template (default system prompt, `add_generation_prompt=False`, so the pooled token is the trailing `\n`); item tables use the same `0)` form as training targets and carry `prompt_version: "paper-v1"`. Images 112×112 (16 visual tokens); right padding.
+- Official preprocessing keeps only the last 10 items per user (then image check + re-5-core); the paper's stats table is pre-truncation. D-01 still open.
+- Stage 1 training: one sample per user (history `seq[:-2]` → target `seq[-2]`), LoRA r16/α32/p0.2 on LM linears plus the vision-block MLPs (suffix matching; vision attention and merger frozen), AdamW 1e-5, 3 epochs, batch 8 (paper 32, D-03).
+- Losses (pv1 = paper): WPCL one-directional over in-batch targets on cosine/τ, per-user margin pos − mean(neg), penalty 1 + β·softplus(α·Δ) with learnable α, β (init 0.5, 0.8); CRTR = symmetric KL of softmax(cos/τ). VLM_SFT = CE(cos/τ) (Eq. 2) = WPCL with penalty 1, no CRTR (`train_arm.py --arm sft`).
+- Paper's Stage-1 numbers are full ranking; the code's Stage-1 eval uses 100 sampled negatives → we use `fullrank_eval.py` (main key `FUSION|masked|cosine` for pv1).
+- Stage 2 (pv1): SASRec 2L/2H, d=128, max_len 10, dropout 0.5, CE over all items, Adam 1e-3, bs 256, patience 10 on valid N@20, `modality_only` (frozen table + linear adapter, no ID table), history masked with −inf.
 - Hyperparameters: τ_WPCL 0.05, τ_CRTR 0.1, λ 0.1 (code defaults).
+- P0 gate: DECISIONS D-25 (pv1), applied with `tools/official/gate_p0.py` on merged audit folders.
 
 ## Current state
 @docs/STATUS.md
