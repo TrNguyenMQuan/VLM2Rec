@@ -162,6 +162,28 @@ def equivalence_check(embedder, inputs, atol=1e-3):
     return {"status": "ok" if diff <= atol else "MISMATCH", "max_abs_diff": diff, "atol": atol}
 
 
+def select_users(data_file, max_users=0, seed=42):
+    users = []
+    with open(data_file, encoding="utf-8") as f:
+        for line in f:
+            parts = line.strip().split()
+            if len(parts) < 3:
+                continue
+            seq = [int(x) for x in parts[1:]]
+            if len(seq) < 3:
+                continue
+            users.append((parts[0], seq))
+    n_all = len(users)
+    if max_users and max_users < n_all:
+        keep = sorted(random.Random(seed).sample(range(n_all), max_users))
+        users = [users[i] for i in keep]
+    return users, n_all
+
+
+def sort_users_by_length(users, id2title):
+    return sorted(users, key=lambda u: (sum(len(str(id2title.get(str(x), ""))) for x in u[1][:-1]), len(u[1]), u[0]))
+
+
 def load_item_table(item_emb_dir):
     import torch
 
@@ -249,26 +271,13 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     img_dir = os.path.join(data_path, f"{args.data_name}_image_pool")
 
-    users = []
-    with open(os.path.join(data_path, f"{args.data_name}.txt"), encoding="utf-8") as f:
-        for line in f:
-            parts = line.strip().split()
-            if len(parts) < 3:
-                continue
-            seq = [int(x) for x in parts[1:]]
-            if len(seq) < 3:
-                continue
-            users.append((parts[0], seq))
-    n_all = len(users)
-    if args.max_users and args.max_users < n_all:
-        keep = sorted(random.Random(args.seed).sample(range(n_all), args.max_users))
-        users = [users[i] for i in keep]
+    users, n_all = select_users(os.path.join(data_path, f"{args.data_name}.txt"), args.max_users, args.seed)
     meta = pd.read_csv(os.path.join(data_path, f"{args.data_name}_item_meta.csv"))
     meta["sid"] = meta["sid"].astype(str)
     ds_obj = SRDataset.__new__(SRDataset)
     ds_obj.id2title = dict(zip(meta["sid"], meta["title"]))
     if not args.no_length_sort:
-        users.sort(key=lambda u: (sum(len(str(ds_obj.id2title.get(str(x), ""))) for x in u[1][:-1]), len(u[1]), u[0]))
+        users = sort_users_by_length(users, ds_obj.id2title)
 
     processor = AutoProcessor.from_pretrained(args.model_name, trust_remote_code=True)
     embedder = VLEmbedder(

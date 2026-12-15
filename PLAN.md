@@ -88,6 +88,7 @@ Dựa trên thời gian trong paper (RTX 3090: Toys ~75 phút/epoch, Beauty ~93 
 - Encode chuỗi user để đánh giá + bảng item: thêm khoảng 10–30 phút mỗi dataset mỗi model.
 - Giá thuê GPU và số compute unit của Colab thay đổi theo thời điểm; cần kiểm tra lại trước khi chọn.
 - **Đo thật trên Kaggle T4 (code snapshot 25/11, Beauty, K_u=1024, batch 8, 2026-12-11/14):** train 86–89 phút/epoch (khoảng 41 giây/bước, model chia 2 T4, bf16 giả lập) → 3 epoch khoảng 4,4 giờ/nhánh; bảng item 9,311 item 56–57 phút (1 T4); direct 2000 user 44 phút; SASRec plug 15–20 phút/seed (`modality_only`), 6–8 phút/seed (`concat`). Một nhánh trọn gói (train + bảng + direct + plug 1 seed) khoảng 6,5 giờ, vừa 1 phiên 12 giờ; full Beauty (khoảng 19 lần số user) không vừa nếu không resume theo bước.
+- **Đo thật trên Kaggle T4, code `paper-v1` (2026-12-15, notebook 03):** train 3 epoch 15,513 s (SFT) / 17,506 s (VLM2Rec), khoảng 86–97 phút/epoch; bảng item 51–52 phút; direct 2000 user 40 phút; plug 3 seed SASRec + dropout test 32 phút; smoke 11 phút. Một commit T (smoke + 1 nhánh trọn gói) 6,5–7,1 giờ; commit V0 (SASRec-ID 5 seed 18 phút, Vanilla bảng + direct 89 phút, plug 5 seed 79 phút) 3,3 giờ.
 
 ### 3.3 Phần mềm (khóa phiên bản theo code tác giả)
 - Python 3.11 (qua `uv`), `torch==2.7.0`, `transformers==4.55.0`, `peft==0.17.0`, `qwen-vl-utils` (bản có tham số `image_patch_size`), `numpy`, `pandas`, `scipy`, `Pillow`, `requests`, `tqdm`, `pyyaml`, `pytest`, `ruff`.
@@ -140,8 +141,11 @@ Mỗi phase có **Gate** (tiêu chí qua). Chưa qua gate thì không sang phase
 - [x] Notebook 01 (CPU): tiền xử lý chính thức cho Beauty + thống kê Checkpoint A. (2026-12-11, D-23)
 - [x] Notebook 02 (GPU): probe runtime, SASRec ID, VLM_Vanilla (full ranking + plug), smoke VLM2Rec; tuỳ chọn train đầy đủ. (Kaggle lần 1–5; SFT/VLM2Rec K_u=1024 seed 42, code snapshot 25/11)
 - [x] Chọn code chuẩn: `paper-v1` (D-26, 2026-12-15); snapshot `third_party/vlm2rec_anon_v2/`, notebook 03, tool có selftest.
-- [ ] Cổng P0 (D-25 pv1) bằng notebook 03: V0 (Vanilla + SASRec-ID), T1/T2 (SFT/VLM2Rec seed 42), T3–T6 (seed 43/44); áp `gate_p0.py`.
-- [ ] Điền `docs/official_code/AUDIT.md`; cập nhật D-01 / D-08 / D-09 (và D-03/04/05 nếu đã train đầy đủ).
+- [x] V0 (Vanilla + SASRec-ID), T1/T2 (SFT/VLM2Rec seed 42) bằng notebook 03 (2026-12-15, AUDIT §3.10; `gate_p0.py` = INCOMPLETE, VLM2Rec ≈ SFT).
+- [x] Notebook 04 chẩn đoán pv1 (B1 + B2 + B3, D-27/28/29), giả lập trọn trên Mac với model tí hon (2026-12-16).
+- [ ] Chạy notebook 04 trên Kaggle (D1, D2 song song); áp D-28 (biến thể thắng) và F3.
+- [ ] Nền đạt D-29 (F1–F4): SFT (+ VLM2Rec) ≥ 3 seed trên cách lấy token đã chọn. Thay cho T3–T6 của D-25 (pv1) trên thiết lập cũ.
+- [ ] Điền `docs/official_code/AUDIT.md` (§3.10 pv1 seed 42 đã có); cập nhật D-01 / D-08 / D-09 (và D-03/04/05 nếu đã train đầy đủ).
 
 Hướng dẫn: `docs/official_code/GUIDE_KAGGLE.md` (bản Colab cũ: `GUIDE_COLAB.md`). **Gate 0.5:** có `summary_Beauty.md` trong `docs/official_code/results/`, và AUDIT mục 5 đã được xác nhận bằng runtime.
 

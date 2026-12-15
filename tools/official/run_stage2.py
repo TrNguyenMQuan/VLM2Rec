@@ -112,6 +112,7 @@ def signature(rec):
         "n_emb_files": rec.get("n_emb_files"), "data_name": rec.get("data_name"),
         "data_dir": rec.get("data_dir", DEFAULT_DATA_DIR), "model_name": rec.get("model_name", "sasrec"),
         "overrides": list(rec.get("overrides") or []), "params": rec.get("params"),
+        "hist_modality": rec.get("hist_modality"),
     }
 
 
@@ -191,6 +192,9 @@ def main():
     ap.add_argument("--dropout_test", action="store_true",
                     help="after each seed, evaluate the checkpoint with text-only / vision-only / fused history tables "
                          "(modality_only only); FUSION must equal the test metrics")
+    ap.add_argument("--hist_modality", default=None, choices=("FUSION", "TEXT", "VISION"),
+                    help="train SASRec with history items from this table of --emb_dir (candidates stay fused; "
+                         "plug_hist_train.py, D-27); default: the official main.py")
     ap.add_argument("--allow_other_tables", action="store_true",
                     help="accept item tables whose prompt_version does not match the code version (smoke tests only)")
     args = ap.parse_args()
@@ -225,12 +229,17 @@ def main():
     label = args.label or f"{args.model_name}_{args.mode}_{emb_name}"
     if args.dropout_test and args.mode != "modality_only":
         ap.error("--dropout_test needs --mode modality_only")
+    if args.hist_modality and args.mode != "modality_only":
+        ap.error("--hist_modality needs --mode modality_only")
+    if args.dropout_test and args.hist_modality not in (None, "FUSION"):
+        ap.error("--dropout_test is defined for checkpoints trained with fused history only")
     record = {
         "label": label, "paper_key": args.paper_key, "code_version": version,
         "data_name": args.data_name, "data_mode": args.data_mode,
         "data_dir": data_dir, "mode": args.mode, "model_name": args.model_name,
         "emb_name": emb_name, "emb_dir": args.emb_dir, "n_emb_files": n_emb_files,
         "params": {k: str(v) for k, v in base.items()}, "overrides": args.set,
+        "hist_modality": args.hist_modality,
     }
     done = previous_seeds(args.out_json, label, signature(record), args.rerun)
     per_seed = []
@@ -261,9 +270,14 @@ def main():
         for kv in args.set:
             k, v = kv.split("=", 1)
             p[k] = v
-        cmd = [sys.executable, "main.py"]
+        if args.hist_modality:
+            cmd = [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "plug_hist_train.py")]
+        else:
+            cmd = [sys.executable, "main.py"]
         for k, v in p.items():
             cmd += [f"--{k}", str(v)]
+        if args.hist_modality:
+            cmd += ["--hist_table_dir", os.path.abspath(args.emb_dir), "--hist_modality", args.hist_modality]
         print(f"[stage2] {label} seed={seed}\n  cd {cf} && {' '.join(cmd)}", flush=True)
         t0 = time.time()
         subprocess.run(cmd, cwd=cf, check=True)

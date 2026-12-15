@@ -141,7 +141,47 @@ its own paths (`VLM2Rec_pv1/`, run ids `{arm}_pv1_K{K}_s{seed}`) and no restore 
 - `make_smoke_data.py`: tiny `BeautySmoke` (first 48 users with ≥ 5 items, 308 items) for the notebook's smoke run.
 - `gate_p0.py`: merges audit folders of several accounts and applies D-25 (pv1): BLOCKED / INCOMPLETE / STOP /
   PASS / PASS-PERFORMANCE / UNDECIDED.
+- `lora_probe.py`: Mac, no GPU. For each checkpoint dir (the folder holding `hf_model/` and `wpcl_state.pt`) prints
+  the LoRA update norm ‖(α/r)·B·A‖ per module type, split LM vs vision, and the raw WPCL α/β (decode with softplus).
+  `uv run --no-project --with torch==2.7.0 --with safetensors --with numpy python -I tools/official/lora_probe.py <ckpt_dir> [...]`
 - Checked on the Mac (2026-12-15): both selftests; Stage 2 + dropout test on `BeautySmoke` with the pv1 copy
   (CPU, FUSION = test); notebook-03 restore cell against a fake `/kaggle/input` (old `VLM2Rec_work` ignored);
   sanity script on the real Beauty data; restore with Kaggle-extracted data (no tar.gz). Not checked on the Mac: anything that loads Qwen (covered by the smoke run).
 - The notebook file itself is the source of truth (it was generated once; edit the `.ipynb`).
+
+## Diagnostic track (notebook 04, since 2026-12-16)
+`notebooks/official/04_diag_pv1_kaggle.ipynb` trains no VLM. It reuses the pv1 seed-42 tables and adapters (inputs:
+`V0/T1/T2_results.tar` + `handoff_pv1_*.zip`) and runs the pre-registered diagnostics of DECISIONS D-27, D-28 and
+D-29 on two Kaggle accounts: `PART = "D1"` (B3 + B1 on Vanilla + Stage-2 determinism check) and `PART = "D2"`
+(B1 on the VLM2Rec adapter + B2). Outputs go to `/kaggle/working/VLM2Rec_pv1_diag/`, archive
+`audit_logs_pv1_diag_<PART>.zip`.
+- `readout_probe.py` (B3): one forward pass per batch over the chat sequence **with** the generation prompt yields six
+  image read-outs (a) `code_last` (official: `\n` after the last `<|im_end|>`), (b) `gen_prompt`, (c) `vision_end`,
+  (d) `visual_mean`, (e) `official_mean` (= the image side of the official `--pooling_type mean`; the official flag
+  also mean-pools text, which stays `last` here), (f) `last_visual`. Causal attention leaves
+  earlier positions unchanged; the first batch checks that the prefix token ids match the code sequence and that (a)
+  equals the official forward (min cosine ≥ 0.999). `--phase items` writes one official-format table per variant
+  (`<tag>_img_<pool>/epoch_0/<model>/item_emb_*.pt`, 8 rows per file, `prompt_version` paper-v1, extra key
+  `image_pooling`; text side copied from `--text_table_dir`, checked with `--expect_text_table_sha`; (a) is compared
+  with that table's image rows, `--min_ref_cos`). `--phase users` encodes the same 2000 users as `fullrank_eval.py`
+  (`select_users`, shortest first) once and ranks every variant (TEXT / VISION / FUSION against the fused table,
+  VISION against the image table); `--save_user_emb` keeps text and all six image vectors (B1). `--adapter_path`
+  works for trained arms. `--selftest` checks the pooling positions on synthetic sequences.
+- `b3_select.py`: applies the D-28 rule (largest image kNN N@20 gain over (a), gain ≥ 0.002 and lower mean item
+  cosine) to `table_probe.py` + `readout_probe.py` outputs and judges F3 (D-29: VISION direct H@20 ≥ 5 × random on
+  the winner) → `b3_selection.json`.
+- `penalty_probe.py` (B1): WPCL penalty of the pv1 code on saved user vectors (`readout_probe.py` or
+  `fullrank_eval.py --save_user_emb`): in-batch groups of 8, cosine margins per modality, gap, penalty with α, β from
+  `wpcl_state.pt` (softplus) or the init 0.5 / 0.8; reports the spread of log-penalty and the ratio of the
+  penalty-path gradient to the fused-logit gradient. Uses the test split (approximation of the training pairs).
+- `plug_hist_train.py` + `run_stage2.py --hist_modality {FUSION,TEXT,VISION}` (B2, D-27): trains SASRec with history
+  items taken from the text / image / fused table of `--emb_dir` while candidates and targets stay fused, shared linear
+  adapter (only `Emb.forward` is replaced; CE loss only). A guard checks that the fused table the official code loads
+  equals `--emb_dir`. FUSION through the wrapper equals the official `main.py` bit for bit (checked on BeautySmoke,
+  CPU, 2026-12-16); `--dropout_test` is allowed for FUSION only.
+- `fullrank_eval.py`: user selection factored into `select_users` / `sort_users_by_length` (same order as before).
+- Checked on the Mac (2026-12-16, CPU, no Qwen weights): all selftests; a tiny random Qwen2.5-VL (real tokenizer and
+  processor) through `readout_probe.py` on BeautySmoke (prefix ids equal, (a) = official forward, 16 tokens per image);
+  the whole notebook in a fake `/kaggle` tree with a 2048-dim tiny model, 1-epoch SASRec and one seed: restore of the 5
+  input files both as archives and as Kaggle-unpacked folders, table SHAs, adapter lookup, both smokes, B3 pipeline with a
+  forced winner (`--min_gain -1`: winner plug, same-session (a) control plug, `b3_tables.tar`), B2 loop and summary.

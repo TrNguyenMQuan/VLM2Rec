@@ -37,6 +37,8 @@ Re-implement arXiv:2603.17450v3 "VLM2Rec: Resolving Modality Collapse in Vision-
   - tests: `uv run pytest -q`
   - lint: `uv run ruff check src tests`
   - item-table probe (Mac, no GPU, a few minutes; no project venv yet): `uv run --no-project --with torch==2.7.0 --with numpy python -I tools/official/table_probe.py --data <DS>.txt --table NAME=<item_emb dir> [--ref NAME] [--compare A:B] --out <json>`
+  - P0 gate (Mac, seconds): `python3 -I tools/official/gate_p0.py --audit_dir <dir> [--audit_dir <dir> ...] [--seeds 42 43 44] --out <json>`
+  - LoRA / WPCL-state probe (Mac, ~1 min): `uv run --no-project --with torch==2.7.0 --with safetensors --with numpy python -I tools/official/lora_probe.py <ckpt_dir> [...]`
 
 ## Compute: Mac (light work) + Kaggle (GPU)
 Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
@@ -53,7 +55,7 @@ Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
 - `PLAN.md` — phases, gates, experiment matrix, debug ladder.
 - `docs/` — STATUS, SESSION_LOG, DECISIONS, RESULTS, PAPER_NOTES, REFERENCE_CODE_NOTES.
 - `src/vlm2rec/{utils,data,stage1,stage2,eval,analysis}` — implementation (to be built).
-- `tools/official/`, `notebooks/official/` (02 = frozen 2026-11-25 code, 03 = `paper-v1` baseline on Kaggle), `docs/official_code/{GUIDE_KAGGLE,AUDIT}.md` — runs of the official release (branch `explore/official-code`); results land in `docs/official_code/results/kaggle_runs/`.
+- `tools/official/`, `notebooks/official/` (02 = frozen 2026-11-25 code, 03 = `paper-v1` baseline on Kaggle, 04 = pv1 diagnostics B1–B3 without VLM training, `PART` D1/D2 on two accounts), `docs/official_code/{GUIDE_KAGGLE,AUDIT}.md` — runs of the official release (branch `explore/official-code`); results land in `docs/official_code/results/kaggle_runs/`.
 - `configs/`, `scripts/`, `tests/`, `notebooks/`, `docker/`.
 - `data/`, `artifacts/`, `runs/` — local outputs (mostly gitignored).
 
@@ -63,7 +65,7 @@ Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
 - Prompts (pv1): text `Describe this item text sequence in one word, 0) {title}, 1) …` (no chat template); image prompt `Describe this item image sequence in one word,` + `0)` image `1)` image … through the chat template (default system prompt, `add_generation_prompt=False`, so the pooled token is the trailing `\n`); item tables use the same `0)` form as training targets and carry `prompt_version: "paper-v1"`. Images 112×112 (16 visual tokens); right padding.
 - Official preprocessing keeps only the last 10 items per user (then image check + re-5-core); the paper's stats table is pre-truncation. D-01 still open.
 - Stage 1 training: one sample per user (history `seq[:-2]` → target `seq[-2]`), LoRA r16/α32/p0.2 on LM linears plus the vision-block MLPs (suffix matching; vision attention and merger frozen), AdamW 1e-5, 3 epochs, batch 8 (paper 32, D-03).
-- Losses (pv1 = paper): WPCL one-directional over in-batch targets on cosine/τ, per-user margin pos − mean(neg), penalty 1 + β·softplus(α·Δ) with learnable α, β (init 0.5, 0.8); CRTR = symmetric KL of softmax(cos/τ). VLM_SFT = CE(cos/τ) (Eq. 2) = WPCL with penalty 1, no CRTR (`train_arm.py --arm sft`).
+- Losses (pv1 = paper): WPCL one-directional over in-batch targets on cosine/τ, per-user margin pos − mean(neg), penalty 1 + β·softplus(α·Δ) with learnable α, β (init 0.5, 0.8; at lr 1e-5 they barely move: 0.498 / 0.798 after 384 steps); CRTR = symmetric KL of softmax(cos/τ). VLM_SFT = CE(cos/τ) (Eq. 2) = WPCL with penalty 1, no CRTR (`train_arm.py --arm sft`).
 - Paper's Stage-1 numbers are full ranking; the code's Stage-1 eval uses 100 sampled negatives → we use `fullrank_eval.py` (main key `FUSION|masked|cosine` for pv1).
 - Stage 2 (pv1): SASRec 2L/2H, d=128, max_len 10, dropout 0.5, CE over all items, Adam 1e-3, bs 256, patience 10 on valid N@20, `modality_only` (frozen table + linear adapter, no ID table), history masked with −inf.
 - Hyperparameters: τ_WPCL 0.05, τ_CRTR 0.1, λ 0.1 (code defaults).
