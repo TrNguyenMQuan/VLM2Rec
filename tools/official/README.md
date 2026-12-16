@@ -185,3 +185,31 @@ D-29 on two Kaggle accounts: `PART = "D1"` (B3 + B1 on Vanilla + Stage-2 determi
   the whole notebook in a fake `/kaggle` tree with a 2048-dim tiny model, 1-epoch SASRec and one seed: restore of the 5
   input files both as archives and as Kaggle-unpacked folders, table SHAs, adapter lookup, both smokes, B3 pipeline with a
   forced winner (`--min_gain -1`: winner plug, same-session (a) control plug, `b3_tables.tar`), B2 loop and summary.
+
+## pop_floor.py
+Popularity floor for the test split (history `seq[:-1]` masked, target `seq[-1]`, full ranking over all items), with
+counts taken from `seq[:-2]` (training part) and from `seq[:-1]`. Pure Python, seconds on the Mac:
+`python3 -I tools/official/pop_floor.py --data <DS>.txt [--max_users 2000 --seed 42] --out <json>` (`--max_users` also
+scores the same random users as `fullrank_eval.select_users`). Beauty (SHA `54160191…`): H@20 0.0253 (11.8 ×
+random), N@20 0.0100; on the 2000 direct users H@20 0.027, N@20 0.0093–0.0097; `docs/official_code/results/kaggle_runs/2026-12-16_pv1_diag_merged/pop_floor_Beauty.json`.
+
+## Research P1-MSC (notebook 05, D-31, since 2026-12-16)
+- `image_pool.py`: image-side read-out for the official `VLEmbedder`. `code_last` = official last token; `visual_mean`
+  = mean of the `<|image_pad|>` hidden states (padding ignored); inputs without `pixel_values` (text) always keep the
+  last token. `install(models, mode, light)` replaces `VLEmbedder.forward`, so training, `generate_item_embeddings` and
+  the official forward in `equivalence_check` all use it. `--selftest`.
+- `train_arm.py`: `--arm msc` = SFT + `--msc_weight` × (CE_text + CE_image), each CE = CE(cos/τ) over in-batch targets
+  (no extra forward pass); `--image_pool {code_last,visual_mean}`. `--stage embed|all` writes `readout.json` next to
+  the item table; the sample log records `image_pool` and `msc_weight`. Selftest: weight 0 = SFT, formula, and a
+  larger image-branch gradient than SFT.
+- `fullrank_eval.py --image_pool`: users encoded with the same read-out; refuses a table whose `readout.json` differs.
+- `p1_verdict.py`: merges notebook 05 audit folders (`stage2_<DS>_p1.json`, `sample_*.json`, `table_probe_*.json`) and
+  applies D-31: (a) msc − sft ≥ 0.003 and Welch t ≥ 2 on per-encoder-seed plug means, (b) mean(FUSION − TEXT history)
+  of msc > 0 and > sft → PASS / PARTIAL / FAIL / UNDECIDED; BLOCKED if paired seeds used different K_u users or a run's
+  image_pool / msc_weight / code_version differs from D-31. Notebook 05 writes `stage2_<DS>_<run>_p1.json` (unique per run).
+  `python3 -I tools/official/p1_verdict.py --audit_dir <d1> --audit_dir <d2> ... --out <json>`; `--selftest`.
+- Checked on the Mac (2026-12-16, CPU, tiny random Qwen2.5-VL with the real processor): 2-step training for msc / sft
+  (visual_mean) and sft (code_last, official forward untouched), same K_u users across arms; item table image rows equal
+  an independent mean of the 16 `<|image_pad|>` states (cos 1.00000; last token 0.31), text rows equal the last token;
+  direct `equivalence_check` ok; read-out mismatch refused; Stage 2 FUSION (dropout, FUSION = test) and TEXT history;
+  the whole notebook 05 in a fake `/kaggle` tree.

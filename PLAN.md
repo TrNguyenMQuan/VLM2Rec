@@ -89,6 +89,7 @@ Dựa trên thời gian trong paper (RTX 3090: Toys ~75 phút/epoch, Beauty ~93 
 - Giá thuê GPU và số compute unit của Colab thay đổi theo thời điểm; cần kiểm tra lại trước khi chọn.
 - **Đo thật trên Kaggle T4 (code snapshot 25/11, Beauty, K_u=1024, batch 8, 2026-12-11/14):** train 86–89 phút/epoch (khoảng 41 giây/bước, model chia 2 T4, bf16 giả lập) → 3 epoch khoảng 4,4 giờ/nhánh; bảng item 9,311 item 56–57 phút (1 T4); direct 2000 user 44 phút; SASRec plug 15–20 phút/seed (`modality_only`), 6–8 phút/seed (`concat`). Một nhánh trọn gói (train + bảng + direct + plug 1 seed) khoảng 6,5 giờ, vừa 1 phiên 12 giờ; full Beauty (khoảng 19 lần số user) không vừa nếu không resume theo bước.
 - **Đo thật trên Kaggle T4, code `paper-v1` (2026-12-15, notebook 03):** train 3 epoch 15,513 s (SFT) / 17,506 s (VLM2Rec), khoảng 86–97 phút/epoch; bảng item 51–52 phút; direct 2000 user 40 phút; plug 3 seed SASRec + dropout test 32 phút; smoke 11 phút. Một commit T (smoke + 1 nhánh trọn gói) 6,5–7,1 giờ; commit V0 (SASRec-ID 5 seed 18 phút, Vanilla bảng + direct 89 phút, plug 5 seed 79 phút) 3,3 giờ.
+- **Đo thật trên Kaggle T4, notebook 04 (2026-12-16):** D1 khoảng 3,1 giờ, gồm 6 bảng ảnh từ 1 lượt forward 28 phút, user 2000 + direct 6 biến thể 42 phút, plug 3 seed 42–55 phút; D2 khoảng 6,4 giờ, gồm direct có lưu vector user 47 phút, mỗi bộ 3 seed SASRec 28–50 phút. Tổng khoảng 9,5 giờ GPU.
 
 ### 3.3 Phần mềm (khóa phiên bản theo code tác giả)
 - Python 3.11 (qua `uv`), `torch==2.7.0`, `transformers==4.55.0`, `peft==0.17.0`, `qwen-vl-utils` (bản có tham số `image_patch_size`), `numpy`, `pandas`, `scipy`, `Pillow`, `requests`, `tqdm`, `pyyaml`, `pytest`, `ruff`.
@@ -143,11 +144,19 @@ Mỗi phase có **Gate** (tiêu chí qua). Chưa qua gate thì không sang phase
 - [x] Chọn code chuẩn: `paper-v1` (D-26, 2026-12-15); snapshot `third_party/vlm2rec_anon_v2/`, notebook 03, tool có selftest.
 - [x] V0 (Vanilla + SASRec-ID), T1/T2 (SFT/VLM2Rec seed 42) bằng notebook 03 (2026-12-15, AUDIT §3.10; `gate_p0.py` = INCOMPLETE, VLM2Rec ≈ SFT).
 - [x] Notebook 04 chẩn đoán pv1 (B1 + B2 + B3, D-27/28/29), giả lập trọn trên Mac với model tí hon (2026-12-16).
-- [ ] Chạy notebook 04 trên Kaggle (D1, D2 song song); áp D-28 (biến thể thắng) và F3.
-- [ ] Nền đạt D-29 (F1–F4): SFT (+ VLM2Rec) ≥ 3 seed trên cách lấy token đã chọn. Thay cho T3–T6 của D-25 (pv1) trên thiết lập cũ.
+- [x] Chạy notebook 04 trên Kaggle (D1, D2 song song); áp D-28 (biến thể thắng) và F3. (2026-12-16, AUDIT §3.11: thắng (e) `official_mean`, hoà với (b)/(d); F3 đạt; plug không đổi; B1 hệ số phạt đồng nhất do cấu trúc; B2 TEXT ≥ FUSION ở cả 3 bảng)
+- [ ] Nền đạt D-29 (F1–F4): SFT ≥ 3 seed trên `visual_mean` (D-30 (b'); chạy cùng P1-MSC, nhánh đối chứng). Thay cho T3–T6 của D-25 (pv1) trên thiết lập cũ.
 - [ ] Điền `docs/official_code/AUDIT.md` (§3.10 pv1 seed 42 đã có); cập nhật D-01 / D-08 / D-09 (và D-03/04/05 nếu đã train đầy đủ).
+- [x] Dừng tái hiện, chuyển sang nghiên cứu (bạn duyệt 2026-12-16; nền đủ dùng: F1, F3, F4 đạt; F2 làm cùng P1).
 
 Hướng dẫn: `docs/official_code/GUIDE_KAGGLE.md` (bản Colab cũ: `GUIDE_COLAB.md`). **Gate 0.5:** có `summary_Beauty.md` trong `docs/official_code/results/`, và AUDIT mục 5 đã được xác nhận bằng runtime.
+
+### Phase R1 — Nghiên cứu P1-MSC (D-31, hạn thứ 6 2026-12-18)
+- [x] Thiết kế + tiêu chí đăng ký trước (D-31); khung báo cáo `docs/REPORT_P1.md` (phần A xong).
+- [x] Code: `image_pool.py`, `train_arm.py --arm msc --image_pool`, `fullrank_eval.py --image_pool`, `p1_verdict.py`; notebook 05; kiểm trên Mac với model tí hon.
+- [ ] Vòng 1 Kaggle: msc s42, sft s42, msc s43.
+- [ ] Vòng 2 Kaggle: sft s43, msc s44, sft s44.
+- [ ] Gộp bằng `p1_verdict.py`, điền phần B của `REPORT_P1.md`, đề xuất bước tiếp theo.
 
 ### Phase 0 — Khởi tạo (Mac, ~0.5 ngày)
 - [ ] `git init` + `.gitignore` (đã có) + commit đầu tiên (cần bạn đồng ý).

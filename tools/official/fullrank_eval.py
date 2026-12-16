@@ -14,8 +14,10 @@ from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import codever
+import image_pool
 
 KS = (5, 10, 20)
+IMAGE_POOL = "code_last"
 
 
 def rank_metrics(seq, items, targets, hist, ks=KS, mask=True, cosine=False, chunk=512):
@@ -140,6 +142,8 @@ def light_forward(embedder, inputs):
     inputs = {k: v.to(dev) for k, v in inputs.items()}
     out = embedder.model(**inputs, output_hidden_states=True, logits_to_keep=1)
     last_hidden = embedder._get_last_hidden(out)
+    if IMAGE_POOL != "code_last":
+        return image_pool.pool(embedder, last_hidden, inputs, IMAGE_POOL)
     attn = inputs.get("attention_mask")
     if attn is None:
         last_idx = torch.full((last_hidden.size(0),), last_hidden.size(1) - 1, dtype=torch.long,
@@ -229,6 +233,8 @@ def main():
     ap.add_argument("--official_forward", action="store_true",
                     help="encode users with the official VLEmbedder.forward (full-vocabulary logits; needs more memory)")
     ap.add_argument("--no_length_sort", action="store_true", help="keep file order instead of shortest-first")
+    ap.add_argument("--image_pool", default="code_last", choices=image_pool.IMAGE_POOLS,
+                    help="image-side read-out of users (and of a generated item table); must match the table (D-30)")
     ap.add_argument("--save_every", type=int, default=10, help="save encoding progress every N batches (0 = never)")
     ap.add_argument("--no_resume", action="store_true", help="ignore <out_json>.partial.pt")
     ap.add_argument("--mirror_results_to", default=None,
@@ -264,8 +270,15 @@ def main():
     sys.path.insert(0, off)
     import utils as U
     from dataset import SRDataset
+    import models
     from models import VLEmbedder
     from peft import PeftModel
+
+    global IMAGE_POOL
+    IMAGE_POOL = args.image_pool
+    if IMAGE_POOL != "code_last":
+        image_pool.install(models, IMAGE_POOL)
+        print(f"[fullrank] image read-out {IMAGE_POOL} (official forward and light forward), text last token")
     from transformers import AutoProcessor
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -300,11 +313,19 @@ def main():
         ns = SimpleNamespace(data_path=data_path, data_name=args.data_name, load_desc=args.tag, epochs=0,
                              model_name=args.model_name, batch_size=args.item_batch_size, device=device)
         U.generate_item_embeddings(ns, embedder, processor)
+        if args.image_pool != "code_last":
+            with open(os.path.join(item_emb_dir, "readout.json"), "w", encoding="utf-8") as f:
+                json.dump({"text_pool": "code_last", "image_pool": args.image_pool, "arm": "vanilla"}, f, indent=1)
         if mirror_to and n_before != math.ceil(len(meta) / args.item_batch_size):
             import shutil
 
             shutil.copytree("./results", mirror_to, dirs_exist_ok=True)
             print(f"[fullrank] item table copied to {mirror_to}")
+    ro_path = os.path.join(item_emb_dir, "readout.json")
+    table_pool = json.load(open(ro_path))["image_pool"] if os.path.exists(ro_path) else "code_last"
+    if table_pool != args.image_pool:
+        raise RuntimeError(f"item table {item_emb_dir} uses image read-out {table_pool}, users would use "
+                           f"{args.image_pool} -> pass --image_pool {table_pool}")
     table, n_files = load_item_table(item_emb_dir)
     prompt_version = codever.check_table_versions(table["prompt_versions"], version, item_emb_dir)
     table_sha = hashlib.sha256(table["fused_embeddings"].contiguous().numpy().tobytes()).hexdigest()
@@ -320,6 +341,7 @@ def main():
     sig = hashlib.sha1(json.dumps({
         "users": [u for u, _ in users], "model": args.model_name, "adapter": adapter_path,
         "image_prompt": args.image_prompt, "batch_size": args.batch_size, "data_path": data_path,
+        "image_pool": args.image_pool,
     }).encode()).hexdigest()
     part_path = f"{out_json}.partial.pt" if (out_json and args.save_every > 0) else None
     text_chunks, img_chunks, start_b, equiv = [], [], 0, None
@@ -407,6 +429,7 @@ def main():
         "encode_seconds": round(enc_sec, 1), "seconds": round(time.time() - t0, 1),
         "batch_size": args.batch_size, "resumed_from_batch": start_b,
         "user_forward": "official" if args.official_forward else "light (logits_to_keep=1)",
+        "image_pool": args.image_pool,
         "equivalence_check": equiv, "length_sorted": not args.no_length_sort,
         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
         "versions": {"torch": torch.__version__},

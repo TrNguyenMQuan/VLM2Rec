@@ -39,6 +39,8 @@ Re-implement arXiv:2603.17450v3 "VLM2Rec: Resolving Modality Collapse in Vision-
   - item-table probe (Mac, no GPU, a few minutes; no project venv yet): `uv run --no-project --with torch==2.7.0 --with numpy python -I tools/official/table_probe.py --data <DS>.txt --table NAME=<item_emb dir> [--ref NAME] [--compare A:B] --out <json>`
   - P0 gate (Mac, seconds): `python3 -I tools/official/gate_p0.py --audit_dir <dir> [--audit_dir <dir> ...] [--seeds 42 43 44] --out <json>`
   - LoRA / WPCL-state probe (Mac, ~1 min): `uv run --no-project --with torch==2.7.0 --with safetensors --with numpy python -I tools/official/lora_probe.py <ckpt_dir> [...]`
+  - P1-MSC verdict (Mac, seconds): `python3 -I tools/official/p1_verdict.py --audit_dir <d1> [--audit_dir <d2> ...] --out <json>`
+  - popularity floor (Mac, seconds): `python3 -I tools/official/pop_floor.py --data <DS>.txt [--max_users 2000] --out <json>`
 
 ## Compute: Mac (light work) + Kaggle (GPU)
 Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
@@ -55,7 +57,7 @@ Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
 - `PLAN.md` — phases, gates, experiment matrix, debug ladder.
 - `docs/` — STATUS, SESSION_LOG, DECISIONS, RESULTS, PAPER_NOTES, REFERENCE_CODE_NOTES.
 - `src/vlm2rec/{utils,data,stage1,stage2,eval,analysis}` — implementation (to be built).
-- `tools/official/`, `notebooks/official/` (02 = frozen 2026-11-25 code, 03 = `paper-v1` baseline on Kaggle, 04 = pv1 diagnostics B1–B3 without VLM training, `PART` D1/D2 on two accounts), `docs/official_code/{GUIDE_KAGGLE,AUDIT}.md` — runs of the official release (branch `explore/official-code`); results land in `docs/official_code/results/kaggle_runs/`.
+- `tools/official/`, `notebooks/official/` (02 = frozen 2026-11-25 code, 03 = `paper-v1` baseline on Kaggle, 04 = pv1 diagnostics B1–B3 without VLM training, `PART` D1/D2 on two accounts, 05 = research P1-MSC, one arm × one encoder seed per Kaggle session, `ARM`/`SEED`), `docs/official_code/{GUIDE_KAGGLE,AUDIT}.md` — runs of the official release (branch `explore/official-code`); results land in `docs/official_code/results/kaggle_runs/`.
 - `configs/`, `scripts/`, `tests/`, `notebooks/`, `docker/`.
 - `data/`, `artifacts/`, `runs/` — local outputs (mostly gitignored).
 
@@ -70,6 +72,8 @@ Since 2026-12-11 GPU runs go to Kaggle notebooks (T4 x2).
 - Stage 2 (pv1): SASRec 2L/2H, d=128, max_len 10, dropout 0.5, CE over all items, Adam 1e-3, bs 256, patience 10 on valid N@20, `modality_only` (frozen table + linear adapter, no ID table), history masked with −inf.
 - Hyperparameters: τ_WPCL 0.05, τ_CRTR 0.1, λ 0.1 (code defaults).
 - P0 gate: DECISIONS D-25 (pv1), applied with `tools/official/gate_p0.py` on merged audit folders.
+- Research phase (user-approved 2026-12-16; reproduction stops here): P1-MSC (D-31) = SFT + 0.5·(CE_text + CE_image) vs SFT, both with image read-out `visual_mean` (`train_arm.py --arm msc|sft --image_pool visual_mean`), Beauty K_u 1024, 3 encoder seeds each; report draft `docs/REPORT_P1.md`, deadline Friday 2026-12-18. The user has 3 Kaggle accounts.
+- Stage 2 is deterministic but chaotic: a table differing at cos ≥ 0.999998 moved plug N@20 by up to 0.0046 per seed (AUDIT §3.11). Compare configurations with unpaired (Welch) statistics, not paired by SASRec seed; differences < ~0.003 over 3 seeds are noise. Popularity floor on Beauty: N@20 0.0100, H@20 0.0253.
 
 ## Current state
 @docs/STATUS.md
